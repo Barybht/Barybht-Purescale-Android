@@ -1,0 +1,56 @@
+# AI Studio platform files, artifacts, and uploaded chat assets
+.aistudio/
+.build-outputs/
+metadata.json
+public/
+
+# Agent instructions and skills
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+AGENT.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+GUARDRAILS.md
+**/SKILL.md
+
+# Gradle, Kotlin, Android, and NDK/CMake build outputs
+.gradle/
+.kotlin/
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+build/
+**/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.log
+*.hprof
+
+# Local configuration, keystores, and secrets
+local.properties
+*.keystore
+*.jks
+*.p12
+purescale-signing-key.zip
+signing-details.txt
+.env
+.env.*
+!.env.example
+
+# IDE and OS files
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
+*.swp
+*~

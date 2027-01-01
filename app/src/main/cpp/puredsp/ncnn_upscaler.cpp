@@ -1,0 +1,1414 @@
+#include "ncnn_upscaler.hpp"
+#include "pure_dsp.hpp"
+#include "tile_runner.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#ifdef PURESCALE_ENABLE_NCNN
+#include <ncnn/cpu.h>
+#include <ncnn/gpu.h>
+#include <ncnn/mat.h>
+#include <ncnn/net.h>
+#include <ncnn/platform.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <cctype>
+#include <cstdio>
+#include <sys/system_properties.h>
+#include <unistd.h>
+#define PS_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "PureScale", __VA_ARGS__)
+#else
+#define PS_LOGW(...) do {} while (0)
+#endif
+#endif
+
+namespace purescale {
+
+namespace {
+
+inline bool is_cancelled(const std::atomic<bool>* flag) {
+    return flag != nullptr && flag->load(std::memory_order_relaxed);
+}
+
+inline int align_up(int value, int alignment) {
+    if (alignment <= 1) return value;
+    const int rem = value % alignment;
+    return rem == 0 ? value : value + (alignment - rem);
+}
+
+#ifdef PURESCALE_ENABLE_NCNN
+std::mutex g_net_mutex;
+std::atomic<bool> g_gpu_initialized{false};
+bool g_vk_instance_created = false;
+int g_gpu_count = 0;
+int g_hw_gpu_index = -1;
+bool g_hw_gpu_avoid_fp16 = false;
+std::string g_hw_gpu_name;
+
+struct CachedNetState {
+    std::unique_ptr<ncnn::Net> net;
+    std::string model_id;
+    std::string models_dir;
+    bool use_vulkan = false;
+    bool allow_fp16_storage = false;
+    bool allow_winograd = true;
+    bool allow_packing = true;
+    bool lightmode = true;
+};
+CachedNetState g_cached_net;
+
+void clear_cached_net_locked() {
+    g_cached_net.net.reset();
+    g_cached_net.model_id.clear();
+    g_cached_net.models_dir.clear();
+    g_cached_net.use_vulkan = false;
+    g_cached_net.allow_fp16_storage = false;
+    g_cached_net.allow_winograd = true;
+    g_cached_net.allow_packing = true;
+    g_cached_net.lightmode = true;
+}
+
+bool is_heavy_rrdb_model(const std::string& model_id) {
+    return model_id == "x4plus" ||
+           model_id == "nomos8k_sc" ||
+           model_id == "lsdir_plus_c" ||
+           model_id == "remacri" ||
+           model_id == "ultrasharp" ||
+           model_id == "hfa2k" ||
+           model_id == "animesharp" ||
+           model_id == "mangajanai" ||
+           model_id == "mangajanai_4x" ||
+           model_id == "x4plus_anime";
+}
+
+#ifdef __ANDROID__
+std::string read_android_prop_lower(const char* name) {
+    char value[PROP_VALUE_MAX]{};
+    const int len = __system_property_get(name, value);
+    if (len <= 0) return {};
+    std::string out(value, static_cast<size_t>(len));
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool contains_any(const std::string& haystack, std::initializer_list<const char*> needles) {
+    for (const char* needle : needles) {
+        if (haystack.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool has_accessible_drm_render_node() {
+    for (int minor = 128; minor < 132; ++minor) {
+        char path[32];
+        std::snprintf(path, sizeof(path), "/dev/dri/renderD%d", minor);
+        if (access(path, R_OK | W_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_mobile_gpu_device_node() {
+    constexpr const char* kNodes[] = {
+        "/dev/kgsl-3d0",
+        "/dev/mali0",
+        "/dev/mali",
+        "/dev/sgpu",
+        "/dev/pvrsrvkm",
+        "/dev/nvhost-ctrl-gpu",
+        "/dev/galcore"
+    };
+    for (const char* node : kNodes) {
+        if (access(node, F_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool should_probe_vulkan_gpu() {
+    const std::string vulkan_hw = read_android_prop_lower("ro.hardware.vulkan");
+    if (contains_any(vulkan_hw, {"pastel", "swiftshader", "lavapipe", "llvmpipe"})) {
+        return false;
+    }
+
+    const std::string egl_hw = read_android_prop_lower("ro.hardware.egl");
+    if (contains_any(vulkan_hw, {"virtio", "virgl", "goldfish", "ranchu"}) ||
+        contains_any(egl_hw, {"swiftshader", "mesa"})) {
+        return has_accessible_drm_render_node();
+    }
+
+    const std::string qemu = read_android_prop_lower("ro.kernel.qemu");
+    const std::string boot_qemu = read_android_prop_lower("ro.boot.qemu");
+    const std::string hw = read_android_prop_lower("ro.hardware");
+    const std::string characteristics = read_android_prop_lower("ro.build.characteristics");
+    const std::string model = read_android_prop_lower("ro.product.model");
+    const std::string fingerprint = read_android_prop_lower("ro.build.fingerprint");
+
+    const bool is_virtual = qemu == "1" || boot_qemu == "1" ||
+        contains_any(hw, {"ranchu", "goldfish", "cutf", "vsoc"}) ||
+        contains_any(characteristics, {"emulator"}) ||
+        contains_any(model, {"emulator", "sdk_gphone", "android sdk"}) ||
+        contains_any(fingerprint, {"generic", "emulator", "vsoc"});
+
+    if (is_virtual) {
+        return has_mobile_gpu_device_node() || has_accessible_drm_render_node();
+    }
+    return true;
+}
+#else
+bool should_probe_vulkan_gpu() {
+    return true;
+}
+#endif
+
+void probe_gpu_devices_locked() {
+    g_gpu_count = 0;
+    g_hw_gpu_index = -1;
+    g_hw_gpu_avoid_fp16 = false;
+    g_hw_gpu_name.clear();
+    if (!should_probe_vulkan_gpu()) {
+        g_gpu_initialized.store(true, std::memory_order_release);
+        return;
+    }
+    if (ncnn::create_gpu_instance() != 0) {
+        g_vk_instance_created = false;
+        g_gpu_initialized.store(true, std::memory_order_release);
+        return;
+    }
+    g_vk_instance_created = true;
+    const int total = ncnn::get_gpu_count();
+    int hw_count = 0;
+    for (int i = 0; i < total; ++i) {
+        const ncnn::GpuInfo& info = ncnn::get_gpu_info(i);
+        // Skip software/CPU Vulkan adapters (type == 3, e.g., SwiftShader/llvmpipe);
+        // native OpenMP CPU execution is faster and avoids emulator rendernode failures.
+        if (info.type() != 3) {
+            if (g_hw_gpu_index < 0) {
+                g_hw_gpu_index = i;
+                g_hw_gpu_name = info.device_name();
+                g_hw_gpu_avoid_fp16 = info.bug_implicit_fp16_arithmetic() ||
+                    info.bug_buffer_image_load_zero();
+            }
+            ++hw_count;
+        }
+    }
+    if (hw_count == 0) {
+        ncnn::destroy_gpu_instance();
+        g_vk_instance_created = false;
+    }
+    g_gpu_count = hw_count;
+    g_gpu_initialized.store(true, std::memory_order_release);
+}
+
+void ensure_gpu_initialized_locked() {
+    if (!g_gpu_initialized.load(std::memory_order_acquire)) {
+        probe_gpu_devices_locked();
+    }
+}
+
+void recover_gpu_instance_locked() {
+    clear_cached_net_locked();
+    if (g_vk_instance_created) {
+        ncnn::destroy_gpu_instance();
+        g_vk_instance_created = false;
+    }
+    g_gpu_initialized.store(false, std::memory_order_release);
+    probe_gpu_devices_locked();
+}
+
+void configure_net_options(
+    ncnn::Net& net,
+    bool use_vulkan,
+    bool allow_fp16_storage,
+    bool allow_winograd,
+    bool allow_packing = true,
+    bool lightmode = true
+) {
+    if (use_vulkan && g_hw_gpu_index >= 0) {
+        net.set_vulkan_device(g_hw_gpu_index);
+    }
+    net.opt.use_vulkan_compute = use_vulkan;
+    const bool use_fp16 = use_vulkan && allow_fp16_storage && !g_hw_gpu_avoid_fp16;
+    net.opt.use_fp16_packed = use_fp16;
+    net.opt.use_fp16_storage = use_fp16;
+    net.opt.use_fp16_uniform = use_fp16;
+    // Keep arithmetic in FP32 to prevent residual skip-branch blackouts on mobile GPU drivers.
+    net.opt.use_fp16_arithmetic = false;
+    net.opt.use_packing_layout = allow_packing;
+    // Skip Winograd on heavy 23-block RRDBs over Vulkan to avoid ~200 MB weight blowup and >1k shader stalls.
+    net.opt.use_winograd_convolution = allow_winograd;
+    net.opt.use_sgemm_convolution = true;
+    net.opt.use_local_pool_allocator = true;
+    net.opt.flush_denormals = 3;
+    net.opt.lightmode = lightmode;
+    if (!use_vulkan) {
+        const int big_cores = ncnn::get_big_cpu_count();
+        net.opt.num_threads = (big_cores >= 2) ? big_cores : std::max(1, ncnn::get_cpu_count());
+    }
+}
+
+bool validate_mat_output(const ncnn::Mat& mat) {
+    if (mat.empty() || mat.c < 3 || mat.w <= 0 || mat.h <= 0) return false;
+    const size_t n = static_cast<size_t>(mat.w) * mat.h;
+    const float* ch0 = mat.channel(0);
+    const float* ch1 = mat.channel(1);
+    const float* ch2 = mat.channel(2);
+    const size_t step = std::max<size_t>(1, n / 2048);
+    float mn = 1e9f;
+    float mx = -1e9f;
+    for (size_t i = 0; i < n; i += step) {
+        const float v0 = ch0[i];
+        const float v1 = ch1[i];
+        const float v2 = ch2[i];
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2)) {
+            return false;
+        }
+        mn = std::min({mn, v0, v1, v2});
+        mx = std::max({mx, v0, v1, v2});
+    }
+    return (mx - mn) > 1e-3f;
+}
+
+bool validate_tile_output(
+    const ncnn::Mat& in_mat,
+    const ncnn::Mat& out_mat,
+    bool strict_heuristics,
+    std::string* out_reason = nullptr
+) {
+    if (in_mat.empty() || in_mat.c < 3 || in_mat.w <= 0 || in_mat.h <= 0) {
+        if (out_reason) *out_reason = "empty input";
+        return false;
+    }
+    if (out_mat.empty() || out_mat.c < 3 || out_mat.w <= 0 || out_mat.h <= 0) {
+        if (out_reason) *out_reason = "empty output";
+        return false;
+    }
+
+    const size_t in_pixels = static_cast<size_t>(in_mat.w) * in_mat.h;
+    const size_t in_step = std::max<size_t>(1, in_pixels / 1024);
+    const float* in_r = in_mat.channel(0);
+    const float* in_g = in_mat.channel(1);
+    const float* in_b = in_mat.channel(2);
+    double in_sum = 0.0;
+    double in_sq_sum = 0.0;
+    double in_c_sum[3] = {0.0, 0.0, 0.0};
+    size_t in_zero_count = 0;
+    size_t in_samples = 0;
+    float in_min = 1.0f;
+    float in_max = 0.0f;
+    for (size_t i = 0; i < in_pixels; i += in_step) {
+        const float r = in_r[i];
+        const float g = in_g[i];
+        const float b = in_b[i];
+        const float luma = (r + g + b) * (1.0f / 3.0f);
+        in_c_sum[0] += r;
+        in_c_sum[1] += g;
+        in_c_sum[2] += b;
+        in_sum += luma;
+        in_sq_sum += static_cast<double>(luma) * static_cast<double>(luma);
+        const float px_max = std::max({r, g, b});
+        if (px_max < 0.025f) ++in_zero_count;
+        in_min = std::min({in_min, r, g, b});
+        in_max = std::max(in_max, px_max);
+        ++in_samples;
+    }
+
+    const size_t out_pixels = static_cast<size_t>(out_mat.w) * out_mat.h;
+    const size_t out_step = std::max<size_t>(1, out_pixels / 2048);
+    const float* ch0 = out_mat.channel(0);
+    const float* ch1 = out_mat.channel(1);
+    const float* ch2 = out_mat.channel(2);
+    double out_sum = 0.0;
+    double out_c_sum[3] = {0.0, 0.0, 0.0};
+    size_t out_zero_count = 0;
+    size_t out_samples = 0;
+    float out_min = 1e9f;
+    float out_max = -1e9f;
+    for (size_t i = 0; i < out_pixels; i += out_step) {
+        const float v0 = ch0[i];
+        const float v1 = ch1[i];
+        const float v2 = ch2[i];
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2)) {
+            PS_LOGW("Tile validation failed: non-finite output");
+            if (out_reason) *out_reason = "non-finite";
+            return false;
+        }
+        const float c0 = std::clamp(v0, 0.0f, 1.0f);
+        const float c1 = std::clamp(v1, 0.0f, 1.0f);
+        const float c2 = std::clamp(v2, 0.0f, 1.0f);
+        out_c_sum[0] += c0;
+        out_c_sum[1] += c1;
+        out_c_sum[2] += c2;
+        out_sum += (c0 + c1 + c2) * (1.0 / 3.0);
+        if (std::max({c0, c1, c2}) < 0.025f) ++out_zero_count;
+        out_min = std::min({out_min, v0, v1, v2});
+        out_max = std::max({out_max, v0, v1, v2});
+        ++out_samples;
+    }
+
+    if (in_samples == 0 || out_samples == 0) {
+        if (out_reason) *out_reason = "no samples";
+        return false;
+    }
+    const float in_mean = static_cast<float>(in_sum / static_cast<double>(in_samples));
+    const double in_var = std::max(0.0, (in_sq_sum / static_cast<double>(in_samples)) -
+        static_cast<double>(in_mean) * static_cast<double>(in_mean));
+    const float in_std = static_cast<float>(std::sqrt(in_var));
+    const float out_mean = static_cast<float>(out_sum / static_cast<double>(out_samples));
+    const float in_zero_frac = static_cast<float>(in_zero_count) / static_cast<float>(in_samples);
+    const float out_zero_frac = static_cast<float>(out_zero_count) / static_cast<float>(out_samples);
+    const float in_range = in_max - in_min;
+    const float out_range = out_max - out_min;
+
+    // Helper for compact diagnostic labels surfaced in result errors.
+    auto format_reason = [&](const char* kind) {
+        if (!out_reason) return;
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%s in=%.2f/%.2f out=%.2f/%.2f z=%.2f->%.2f",
+                      kind, in_mean, in_std, out_mean, out_range, in_zero_frac, out_zero_frac);
+        *out_reason = buf;
+    };
+
+    // Dead constant output on strongly structured input is invalid on both GPU and CPU.
+    if (in_range > 0.30f && in_std > 0.12f && out_range < 1e-4f) {
+        PS_LOGW("Tile validation failed: flat output in_range=%.3f in_std=%.3f out_range=%.5f",
+                in_range, in_std, out_range);
+        format_reason("flat");
+        return false;
+    }
+
+    // Driver skip-branch corruption heuristics apply only on Vulkan GPU; CPU serves as the reference backend.
+    if (!strict_heuristics) {
+        return true;
+    }
+
+    if (in_range > 0.25f && in_std > 0.08f && out_range < 1e-3f) {
+        PS_LOGW("Tile validation failed: flat output in_range=%.3f in_std=%.3f out_range=%.5f",
+                in_range, in_std, out_range);
+        format_reason("flat");
+        return false;
+    }
+    // Require genuine mean drop so high-contrast manga ink turning dark gray into #000000 does not false-fail.
+    if (in_mean > 0.28f && in_std > 0.03f && in_range > 0.15f) {
+        const bool luma_collapse = (out_mean < 0.04f) || (out_mean < in_mean * 0.25f);
+        const bool black_flood = (in_zero_frac < 0.15f) &&
+            (out_zero_frac > in_zero_frac + 0.45f) &&
+            (out_mean < in_mean * 0.60f);
+        if (luma_collapse || black_flood) {
+            PS_LOGW("Tile validation failed: brightness collapse in_mean=%.3f in_std=%.3f out_mean=%.3f in_zero=%.3f out_zero=%.3f",
+                    in_mean, in_std, out_mean, in_zero_frac, out_zero_frac);
+            format_reason(luma_collapse ? "collapse" : "black_flood");
+            return false;
+        }
+    }
+    if (in_mean > 0.22f && in_zero_frac < 0.10f && out_zero_frac > 0.80f && out_mean < in_mean * 0.30f) {
+        PS_LOGW("Tile validation failed: blackout in_mean=%.3f out_mean=%.3f in_zero=%.3f out_zero=%.3f",
+                in_mean, out_mean, in_zero_frac, out_zero_frac);
+        format_reason("blackout");
+        return false;
+    }
+    if (in_mean < 0.30f && out_mean > 0.88f && (out_mean - in_mean) > 0.58f) {
+        PS_LOGW("Tile validation failed: blowout in_mean=%.3f out_mean=%.3f", in_mean, out_mean);
+        format_reason("blowout");
+        return false;
+    }
+    if (in_mean > 0.28f && in_range > 0.15f) {
+        for (int c = 0; c < 3; ++c) {
+            const float ic = static_cast<float>(in_c_sum[c] / static_cast<double>(in_samples));
+            const float oc = static_cast<float>(out_c_sum[c] / static_cast<double>(out_samples));
+            if (ic > 0.25f && oc < ic * 0.15f && out_mean < in_mean * 0.75f) {
+                PS_LOGW("Tile validation failed: channel %d collapse in=%.3f out=%.3f out_mean=%.3f",
+                        c, ic, oc, out_mean);
+                format_reason("channel");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+float compute_mat_mean_abs_diff_255(const ncnn::Mat& a, const ncnn::Mat& b) {
+    if (a.empty() || b.empty() || a.c < 3 || b.c < 3 || a.w != b.w || a.h != b.h) {
+        return -1.0f;
+    }
+    const size_t n = static_cast<size_t>(a.w) * a.h;
+    const size_t step = std::max<size_t>(1, n / 4096);
+    double sum = 0.0;
+    size_t count = 0;
+    for (int c = 0; c < 3; ++c) {
+        const float* pa = a.channel(c);
+        const float* pb = b.channel(c);
+        for (size_t i = 0; i < n; i += step) {
+            const float va = std::clamp(pa[i] * 255.0f, 0.0f, 255.0f);
+            const float vb = std::clamp(pb[i] * 255.0f, 0.0f, 255.0f);
+            sum += std::fabs(static_cast<double>(va - vb));
+            ++count;
+        }
+    }
+    return count > 0 ? static_cast<float>(sum / static_cast<double>(count)) : -1.0f;
+}
+
+// Reuse pooled Vulkan device/staging allocators across passes instead of reallocating per dispatch.
+struct VkTileAllocGuard {
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    ncnn::VkAllocator* blob_alloc = nullptr;
+    ncnn::VkAllocator* staging_alloc = nullptr;
+    explicit VkTileAllocGuard(const ncnn::Net& target_net) {
+        if (target_net.opt.use_vulkan_compute) {
+            vkdev = target_net.vulkan_device();
+            if (vkdev) {
+                blob_alloc = vkdev->acquire_blob_allocator();
+                staging_alloc = vkdev->acquire_staging_allocator();
+            }
+        }
+    }
+    ~VkTileAllocGuard() {
+        if (vkdev) {
+            if (blob_alloc) vkdev->reclaim_blob_allocator(blob_alloc);
+            if (staging_alloc) vkdev->reclaim_staging_allocator(staging_alloc);
+        }
+    }
+    VkTileAllocGuard(const VkTileAllocGuard&) = delete;
+    VkTileAllocGuard& operator=(const VkTileAllocGuard&) = delete;
+};
+
+bool run_benchmark_pass(
+    ncnn::Net& net,
+    const std::vector<uint8_t>& rgb_patch,
+    int pw,
+    int ph,
+    const char* in_name,
+    const char* out_name,
+    ncnn::Mat& out_mat,
+    double& elapsed_ms,
+    ncnn::VkAllocator* blob_alloc = nullptr,
+    ncnn::VkAllocator* staging_alloc = nullptr
+) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ncnn::Mat in_mat = ncnn::Mat::from_pixels(rgb_patch.data(), ncnn::Mat::PIXEL_RGB, pw, ph);
+    const float norm_vals[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
+    in_mat.substract_mean_normalize(nullptr, norm_vals);
+
+    ncnn::Extractor ex = net.create_extractor();
+    if (blob_alloc) {
+        ex.set_blob_vkallocator(blob_alloc);
+        ex.set_workspace_vkallocator(blob_alloc);
+    }
+    if (staging_alloc) {
+        ex.set_staging_vkallocator(staging_alloc);
+    }
+    if (ex.input(in_name, in_mat) != 0) return false;
+    if (ex.extract(out_name, out_mat) != 0) return false;
+
+    // Touch host memory to guarantee GPU→CPU synchronization and realistic readback timing.
+    if (!validate_mat_output(out_mat)) return false;
+    const auto t1 = std::chrono::steady_clock::now();
+    elapsed_ms = std::max(0.1, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    return true;
+}
+
+bool asset_exists(AAssetManager* mgr, const std::string& path) {
+#ifdef __ANDROID__
+    if (!mgr) return false;
+    AAsset* a = AAssetManager_open(mgr, path.c_str(), AASSET_MODE_UNKNOWN);
+    if (!a) return false;
+    AAsset_close(a);
+    return true;
+#else
+    (void)mgr;
+    (void)path;
+    return false;
+#endif
+}
+
+bool is_safe_model_id(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    if (id[0] == '.' || id.find("..") != std::string::npos) return false;
+    for (unsigned char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Derived 3x photo .param graphs reuse their parent 4x bundled weights to avoid duplicating .bin assets.
+std::string resolve_bundled_bin_id(const std::string& model_id) {
+    if (model_id == "compact_c3_x3") return "compact_c3";
+    if (model_id == "clear_reality_v1_x3") return "clear_reality_v1";
+    if (model_id == "general_v3_x3") return "general_v3";
+    return model_id;
+}
+
+bool load_net_weights(
+    ncnn::Net& net,
+    const std::string& model_id,
+    const std::string& models_dir,
+#ifdef __ANDROID__
+    AAssetManager* asset_mgr,
+#else
+    void* asset_mgr,
+#endif
+    std::string* out_err = nullptr
+) {
+    if (!is_safe_model_id(model_id)) {
+        if (out_err) *out_err = "Invalid model id";
+        return false;
+    }
+    std::string last_err;
+    namespace fs = std::filesystem;
+    if (!models_dir.empty()) {
+        const fs::path p_param = fs::path(models_dir) / (model_id + ".param");
+        const fs::path p_bin = fs::path(models_dir) / (model_id + ".bin");
+        std::error_code ec;
+        const bool files_ok =
+            fs::is_regular_file(p_param, ec) && !ec &&
+            fs::is_regular_file(p_bin, ec) && !ec &&
+            fs::file_size(p_param, ec) > 0 && !ec &&
+            fs::file_size(p_bin, ec) > 0 && !ec;
+        if (files_ok) {
+            const int prc = net.load_param(p_param.string().c_str());
+            if (prc == 0) {
+                const int brc = net.load_model(p_bin.string().c_str());
+                if (brc == 0) {
+                    return true;
+                }
+                last_err = "Failed to load weights file (rc=" + std::to_string(brc) + ")";
+                PS_LOGW("load_model failed model=%s path=%s rc=%d",
+                        model_id.c_str(), p_bin.string().c_str(), brc);
+            } else {
+                last_err = "Failed to load graph file (rc=" + std::to_string(prc) + ")";
+                PS_LOGW("load_param failed model=%s path=%s rc=%d",
+                        model_id.c_str(), p_param.string().c_str(), prc);
+            }
+            net.clear();
+        }
+    }
+
+#ifdef __ANDROID__
+    if (asset_mgr) {
+        const std::string a_param = "models/" + model_id + ".param";
+        const std::string a_bin = "models/" + resolve_bundled_bin_id(model_id) + ".bin";
+        if (asset_exists(asset_mgr, a_param) && asset_exists(asset_mgr, a_bin)) {
+            const int prc = net.load_param(asset_mgr, a_param.c_str());
+            if (prc == 0) {
+                const int brc = net.load_model(asset_mgr, a_bin.c_str());
+                if (brc == 0) {
+                    return true;
+                }
+                last_err = "Failed to load bundled weights (rc=" + std::to_string(brc) + ")";
+                PS_LOGW("load_model asset failed model=%s asset=%s rc=%d",
+                        model_id.c_str(), a_bin.c_str(), brc);
+            } else {
+                last_err = "Failed to load bundled graph (rc=" + std::to_string(prc) + ")";
+                PS_LOGW("load_param asset failed model=%s asset=%s rc=%d",
+                        model_id.c_str(), a_param.c_str(), prc);
+            }
+            net.clear();
+        }
+    }
+#else
+    (void)asset_mgr;
+#endif
+    if (out_err) {
+        *out_err = last_err.empty() ? ("Model weights not found for " + model_id) : last_err;
+    }
+    return false;
+}
+
+bool run_tiled_with_net(
+    ncnn::Net& net,
+    const RgbaImage& src,
+    int tile_size,
+    int pre_padding,
+    int tile_alignment,
+    int net_scale_hint,
+    const std::atomic<bool>* cancel_flag,
+    const std::function<void(float)>& on_progress,
+    RgbaImage& out_img,
+    int& out_net_scale,
+    std::string& err
+) {
+    const auto input_names = net.input_names();
+    const auto output_names = net.output_names();
+    if (input_names.empty() || output_names.empty()) {
+        err = "Model graph missing input/output blobs";
+        return false;
+    }
+    const char* in_name = input_names.front();
+    const char* out_name = output_names.front();
+
+    const int align = std::max(1, tile_alignment);
+    const int pad = std::max(4, pre_padding);
+    const int base_step = align_up(std::max(64, tile_size), align);
+
+    // Avoid launching an extra full-network tile row/column for a small <=24px trailing border sliver.
+    auto resolve_grid = [align](int dim, int default_step, int& out_step, int& out_count) {
+        out_step = default_step;
+        out_count = std::max(1, (dim + out_step - 1) / out_step);
+        if (out_count > 1) {
+            const int rem = dim - (out_count - 1) * out_step;
+            if (rem > 0 && rem <= 24) {
+                const int balanced = align_up((dim + out_count - 2) / (out_count - 1), align);
+                if (balanced <= out_step + 28) {
+                    --out_count;
+                    out_step = balanced;
+                }
+            }
+        }
+    };
+    int step_x = base_step;
+    int step_y = base_step;
+    int cols = 1;
+    int rows = 1;
+    resolve_grid(src.width, base_step, step_x, cols);
+    resolve_grid(src.height, base_step, step_y, rows);
+    const int total_tiles = std::max(1, cols * rows);
+
+    bool has_alpha = false;
+    for (size_t i = 3; i < src.pixels.size(); i += 4) {
+        if (src.pixels[i] < 254) {
+            has_alpha = true;
+            break;
+        }
+    }
+
+    int net_scale = 0;
+    int done_tiles = 0;
+    if (on_progress) {
+        on_progress(0.02f);
+    }
+
+    constexpr float kInv255 = 1.0f / 255.0f;
+    ncnn::Mat in_mat;
+    VkTileAllocGuard vk_alloc_guard(net);
+
+    for (int ty = 0; ty < rows; ++ty) {
+        const int core_y = ty * step_y;
+        const int core_h = std::min(step_y, src.height - core_y);
+
+        for (int tx = 0; tx < cols; ++tx) {
+            if (is_cancelled(cancel_flag)) {
+                err = "Cancelled";
+                return false;
+            }
+            const int core_x = tx * step_x;
+            const int core_w = std::min(step_x, src.width - core_x);
+
+            const int pad_left = pad;
+            const int pad_top = pad;
+            const int raw_pw = core_w + pad_left + pad;
+            const int raw_ph = core_h + pad_top + pad;
+            const int pw = align_up(raw_pw, align);
+            const int ph = align_up(raw_ph, align);
+
+            // Reuse planar RGB tile buffer across same-sized tiles to avoid repeated heap churn.
+            if (in_mat.w != pw || in_mat.h != ph || in_mat.c != 3) {
+                in_mat.create(pw, ph, 3);
+            }
+            if (in_mat.empty()) {
+                err = "ncnn input allocation failed";
+                return false;
+            }
+            float* dst_r = in_mat.channel(0);
+            float* dst_g = in_mat.channel(1);
+            float* dst_b = in_mat.channel(2);
+
+            const int sx0 = core_x - pad_left;
+            const int x_in_start = std::clamp(-sx0, 0, pw);
+            const int x_in_end = std::clamp(src.width - sx0, x_in_start, pw);
+            const int src_last_x_off = (src.width - 1) * 4;
+
+            for (int py = 0; py < ph; ++py) {
+                const int sy = std::clamp(core_y + py - pad_top, 0, src.height - 1);
+                const uint8_t* src_row = src.pixels.data() + static_cast<size_t>(sy) * static_cast<size_t>(src.width) * 4;
+                const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(pw);
+                float* r_row = dst_r + row_off;
+                float* g_row = dst_g + row_off;
+                float* b_row = dst_b + row_off;
+
+                if (x_in_start > 0) {
+                    const float r0 = static_cast<float>(src_row[0]) * kInv255;
+                    const float g0 = static_cast<float>(src_row[1]) * kInv255;
+                    const float b0 = static_cast<float>(src_row[2]) * kInv255;
+                    for (int px = 0; px < x_in_start; ++px) {
+                        r_row[px] = r0;
+                        g_row[px] = g0;
+                        b_row[px] = b0;
+                    }
+                }
+                if (x_in_end > x_in_start) {
+                    const uint8_t* seq_ptr = src_row + static_cast<size_t>(sx0 + x_in_start) * 4;
+                    for (int px = x_in_start; px < x_in_end; ++px, seq_ptr += 4) {
+                        r_row[px] = static_cast<float>(seq_ptr[0]) * kInv255;
+                        g_row[px] = static_cast<float>(seq_ptr[1]) * kInv255;
+                        b_row[px] = static_cast<float>(seq_ptr[2]) * kInv255;
+                    }
+                }
+                if (x_in_end < pw) {
+                    const float r1 = static_cast<float>(src_row[src_last_x_off]) * kInv255;
+                    const float g1 = static_cast<float>(src_row[src_last_x_off + 1]) * kInv255;
+                    const float b1 = static_cast<float>(src_row[src_last_x_off + 2]) * kInv255;
+                    for (int px = x_in_end; px < pw; ++px) {
+                        r_row[px] = r1;
+                        g_row[px] = g1;
+                        b_row[px] = b1;
+                    }
+                }
+            }
+
+            ncnn::Extractor ex = net.create_extractor();
+            if (vk_alloc_guard.blob_alloc) {
+                ex.set_blob_vkallocator(vk_alloc_guard.blob_alloc);
+                ex.set_workspace_vkallocator(vk_alloc_guard.blob_alloc);
+            }
+            if (vk_alloc_guard.staging_alloc) {
+                ex.set_staging_vkallocator(vk_alloc_guard.staging_alloc);
+            }
+            if (ex.input(in_name, in_mat) != 0) {
+                err = "ncnn input bind failed";
+                return false;
+            }
+            ncnn::Mat out_mat;
+            const int extract_rc = ex.extract(out_name, out_mat);
+            if (extract_rc != 0) {
+                err = "ncnn tile extract failed (rc=" + std::to_string(extract_rc) +
+                      ", tile=" + std::to_string(done_tiles + 1) + "/" + std::to_string(total_tiles) +
+                      ", " + std::to_string(pw) + "x" + std::to_string(ph) + ")";
+                return false;
+            }
+            std::string val_reason;
+            if (!validate_tile_output(in_mat, out_mat, net.opt.use_vulkan_compute, &val_reason)) {
+                err = "ncnn tile failed validation [" + val_reason + "] (tile=" +
+                      std::to_string(done_tiles + 1) + "/" + std::to_string(total_tiles) +
+                      ", " + std::to_string(pw) + "x" + std::to_string(ph) + ")";
+                return false;
+            }
+
+            if (net_scale == 0) {
+                if (net_scale_hint >= 1 && net_scale_hint <= 8) {
+                    net_scale = net_scale_hint;
+                } else {
+                    const float r_full = static_cast<float>(out_mat.w) / static_cast<float>(pw);
+                    const float r_core = static_cast<float>(out_mat.w) / static_cast<float>(std::max(1, pw - 2 * pad));
+                    // Pick the integer scale (2, 3, or 4) closest to either same-padded or valid-padded output.
+                    const float d2 = std::min(std::abs(r_full - 2.0f), std::abs(r_core - 2.0f));
+                    const float d3 = std::min(std::abs(r_full - 3.0f), std::abs(r_core - 3.0f));
+                    const float d4 = std::min(std::abs(r_full - 4.0f), std::abs(r_core - 4.0f));
+                    net_scale = (d2 <= d3 && d2 <= d4) ? 2 : ((d3 <= d4) ? 3 : 4);
+                }
+                const size_t ow = static_cast<size_t>(src.width) * static_cast<size_t>(net_scale);
+                const size_t oh = static_cast<size_t>(src.height) * static_cast<size_t>(net_scale);
+                if (ow == 0 || oh == 0 || ow > (std::numeric_limits<size_t>::max() / 4) / oh) {
+                    err = "Output dimensions overflow";
+                    return false;
+                }
+                out_img.width = static_cast<int>(ow);
+                out_img.height = static_cast<int>(oh);
+                out_img.pixels.assign(ow * oh * 4, 255);
+            }
+
+            const int trim_x = std::max(0, (pw * net_scale - out_mat.w) / 2);
+            const int trim_y = std::max(0, (ph * net_scale - out_mat.h) / 2);
+            const int ox_start = std::max(0, pad_left * net_scale - trim_x);
+            const int oy_start = std::max(0, pad_top * net_scale - trim_y);
+            const int dst_x0 = core_x * net_scale;
+            const int dst_y0 = core_y * net_scale;
+            const int cw_out = std::min(core_w * net_scale, out_img.width - dst_x0);
+            const int ch_out = std::min(core_h * net_scale, out_img.height - dst_y0);
+
+            const float* ch_r = out_mat.channel(0);
+            const float* ch_g = out_mat.channel(1);
+            const float* ch_b = out_mat.channel(2);
+            const int mw = out_mat.w;
+            const int mh = out_mat.h;
+            const bool direct_x = (ox_start >= 0 && (ox_start + cw_out) <= mw);
+
+            for (int y = 0; y < ch_out; ++y) {
+                const int my = std::clamp(oy_start + y, 0, mh - 1);
+                const size_t src_off_row = static_cast<size_t>(my) * static_cast<size_t>(mw);
+                uint8_t* dst_ptr = out_img.pixels.data() +
+                    (static_cast<size_t>(dst_y0 + y) * static_cast<size_t>(out_img.width) + static_cast<size_t>(dst_x0)) * 4;
+                if (direct_x) {
+                    const float* sr = ch_r + src_off_row + static_cast<size_t>(ox_start);
+                    const float* sg = ch_g + src_off_row + static_cast<size_t>(ox_start);
+                    const float* sb = ch_b + src_off_row + static_cast<size_t>(ox_start);
+                    for (int x = 0; x < cw_out; ++x, dst_ptr += 4) {
+                        const float rv = std::clamp(sr[x] * 255.0f, 0.0f, 255.0f);
+                        const float gv = std::clamp(sg[x] * 255.0f, 0.0f, 255.0f);
+                        const float bv = std::clamp(sb[x] * 255.0f, 0.0f, 255.0f);
+                        dst_ptr[0] = static_cast<uint8_t>(rv + 0.5f);
+                        dst_ptr[1] = static_cast<uint8_t>(gv + 0.5f);
+                        dst_ptr[2] = static_cast<uint8_t>(bv + 0.5f);
+                    }
+                } else {
+                    for (int x = 0; x < cw_out; ++x, dst_ptr += 4) {
+                        const size_t mi = src_off_row + static_cast<size_t>(std::clamp(ox_start + x, 0, mw - 1));
+                        const float rv = std::clamp(ch_r[mi] * 255.0f, 0.0f, 255.0f);
+                        const float gv = std::clamp(ch_g[mi] * 255.0f, 0.0f, 255.0f);
+                        const float bv = std::clamp(ch_b[mi] * 255.0f, 0.0f, 255.0f);
+                        dst_ptr[0] = static_cast<uint8_t>(rv + 0.5f);
+                        dst_ptr[1] = static_cast<uint8_t>(gv + 0.5f);
+                        dst_ptr[2] = static_cast<uint8_t>(bv + 0.5f);
+                    }
+                }
+            }
+
+            done_tiles++;
+            if (on_progress) {
+                on_progress(static_cast<float>(done_tiles) / static_cast<float>(total_tiles));
+            }
+        }
+    }
+
+    if (has_alpha && out_img.width > 0 && out_img.height > 0) {
+        const float sx_scale = static_cast<float>(src.width) / static_cast<float>(out_img.width);
+        const float sy_scale = static_cast<float>(src.height) / static_cast<float>(out_img.height);
+        std::vector<int> x0_lut(static_cast<size_t>(out_img.width));
+        std::vector<int> x1_lut(static_cast<size_t>(out_img.width));
+        std::vector<float> tx_lut(static_cast<size_t>(out_img.width));
+        for (int x = 0; x < out_img.width; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) * sx_scale - 0.5f;
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, src.width - 1);
+            x0_lut[static_cast<size_t>(x)] = x0 * 4 + 3;
+            x1_lut[static_cast<size_t>(x)] = std::min(x0 + 1, src.width - 1) * 4 + 3;
+            tx_lut[static_cast<size_t>(x)] = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+        }
+        for (int y = 0; y < out_img.height; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * sy_scale - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, src.height - 1);
+            const int y1 = std::min(y0 + 1, src.height - 1);
+            const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            const uint8_t* row0 = src.pixels.data() + static_cast<size_t>(y0) * static_cast<size_t>(src.width) * 4;
+            const uint8_t* row1 = src.pixels.data() + static_cast<size_t>(y1) * static_cast<size_t>(src.width) * 4;
+            uint8_t* dst_alpha = out_img.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(out_img.width) * 4 + 3;
+            for (int x = 0; x < out_img.width; ++x, dst_alpha += 4) {
+                const int o0 = x0_lut[static_cast<size_t>(x)];
+                const int o1 = x1_lut[static_cast<size_t>(x)];
+                const float tx = tx_lut[static_cast<size_t>(x)];
+                const float a00 = static_cast<float>(row0[o0]);
+                const float a10 = static_cast<float>(row0[o1]);
+                const float a01 = static_cast<float>(row1[o0]);
+                const float a11 = static_cast<float>(row1[o1]);
+                const float top = a00 + (a10 - a00) * tx;
+                const float bot = a01 + (a11 - a01) * tx;
+                *dst_alpha = static_cast<uint8_t>(std::clamp(top + (bot - top) * ty, 0.0f, 255.0f) + 0.5f);
+            }
+        }
+    }
+
+    out_net_scale = net_scale;
+    return true;
+}
+#endif
+
+} // namespace
+
+void init_ncnn_runtime() {
+#ifdef PURESCALE_ENABLE_NCNN
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    ensure_gpu_initialized_locked();
+#endif
+}
+
+int get_ncnn_gpu_count() {
+#ifdef PURESCALE_ENABLE_NCNN
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    ensure_gpu_initialized_locked();
+    return g_gpu_count;
+#else
+    return 0;
+#endif
+}
+
+int get_ncnn_gpu_count_if_initialized() {
+#ifdef PURESCALE_ENABLE_NCNN
+    return g_gpu_initialized.load(std::memory_order_acquire) ? g_gpu_count : -1;
+#else
+    return 0;
+#endif
+}
+
+void clear_ncnn_cache() {
+#ifdef PURESCALE_ENABLE_NCNN
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    clear_cached_net_locked();
+#endif
+}
+
+bool has_model_available(
+    const std::string& model_id,
+    const std::string& models_dir,
+#ifdef __ANDROID__
+    AAssetManager* asset_mgr
+#else
+    void* asset_mgr
+#endif
+) {
+#ifdef PURESCALE_ENABLE_NCNN
+    if (!is_safe_model_id(model_id)) return false;
+    namespace fs = std::filesystem;
+    if (!models_dir.empty()) {
+        std::error_code ec;
+        const fs::path p_param = fs::path(models_dir) / (model_id + ".param");
+        const fs::path p_bin = fs::path(models_dir) / (model_id + ".bin");
+        if (fs::is_regular_file(p_param, ec) && !ec &&
+            fs::is_regular_file(p_bin, ec) && !ec &&
+            fs::file_size(p_param, ec) >= 8 && !ec &&
+            fs::file_size(p_bin, ec) >= 1024 && !ec) {
+            return true;
+        }
+    }
+#ifdef __ANDROID__
+    return asset_exists(asset_mgr, "models/" + model_id + ".param") &&
+           asset_exists(asset_mgr, "models/" + resolve_bundled_bin_id(model_id) + ".bin");
+#else
+    (void)asset_mgr;
+    return false;
+#endif
+#else
+    (void)model_id;
+    (void)models_dir;
+    (void)asset_mgr;
+    return false;
+#endif
+}
+
+NcnnBenchmarkResult run_ncnn_benchmark(
+    const std::string& model_id,
+    const std::string& models_dir,
+#ifdef __ANDROID__
+    AAssetManager* asset_mgr
+#else
+    void* asset_mgr
+#endif
+) {
+    NcnnBenchmarkResult res{};
+#ifndef PURESCALE_ENABLE_NCNN
+    (void)model_id;
+    (void)models_dir;
+    (void)asset_mgr;
+    return res;
+#else
+    constexpr int kDim = 192;
+    constexpr int kRuns = 3;
+    std::vector<uint8_t> rgb_patch(static_cast<size_t>(kDim) * kDim * 3);
+    for (int y = 0; y < kDim; ++y) {
+        for (int x = 0; x < kDim; ++x) {
+            const size_t o = (static_cast<size_t>(y) * kDim + x) * 3;
+            const int stripe = ((x / 8) + (y / 8)) & 1 ? 48 : 0;
+            const int diag = ((x ^ y) * 255) / kDim;
+            rgb_patch[o] = static_cast<uint8_t>(std::clamp((x * 255) / kDim + stripe, 0, 255));
+            rgb_patch[o + 1] = static_cast<uint8_t>(std::clamp((y * 255) / kDim + (stripe / 2), 0, 255));
+            rgb_patch[o + 2] = static_cast<uint8_t>(std::clamp(diag, 0, 255));
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    clear_cached_net_locked();
+
+    ncnn::Mat cpu_ref{};
+
+    // 1. CPU benchmark (model loaded outside timing; 1 warmup + 3 timed runs).
+    {
+        ncnn::Net cpu_net;
+        configure_net_options(cpu_net, /*use_vulkan=*/false, /*allow_fp16_storage=*/false, /*allow_winograd=*/true);
+
+        if (load_net_weights(cpu_net, model_id, models_dir, asset_mgr)) {
+            const auto in_names = cpu_net.input_names();
+            const auto out_names = cpu_net.output_names();
+            if (!in_names.empty() && !out_names.empty()) {
+                res.used_ncnn = true;
+                double dummy_ms = 0.0;
+                if (run_benchmark_pass(cpu_net, rgb_patch, kDim, kDim, in_names.front(), out_names.front(), cpu_ref, dummy_ms)) {
+                    std::vector<double> samples;
+                    samples.reserve(kRuns);
+                    bool ok = true;
+                    for (int r = 0; r < kRuns; ++r) {
+                        ncnn::Mat tmp{};
+                        double ms = 0.0;
+                        if (!run_benchmark_pass(cpu_net, rgb_patch, kDim, kDim, in_names.front(), out_names.front(), tmp, ms)) {
+                            ok = false;
+                            break;
+                        }
+                        samples.push_back(ms);
+                    }
+                    if (ok && samples.size() == kRuns) {
+                        std::sort(samples.begin(), samples.end());
+                        res.cpu_min_ms = static_cast<float>(samples.front());
+                        res.cpu_median_ms = static_cast<float>(samples[kRuns / 2]);
+                        res.cpu_max_ms = static_cast<float>(samples.back());
+                    }
+                }
+            }
+        }
+    }
+
+    if (!res.used_ncnn || res.cpu_median_ms <= 0.0f) {
+        return res;
+    }
+
+    // 2. Hardware Vulkan GPU benchmark (skips software adapters type == 3).
+    ensure_gpu_initialized_locked();
+    const bool has_hw_gpu = (g_gpu_count > 0 && g_hw_gpu_index >= 0);
+    if (has_hw_gpu) {
+        res.gpu_device_name = g_hw_gpu_name;
+        auto try_gpu_benchmark = [&](bool allow_fp16_storage, bool allow_winograd) -> bool {
+            if (g_gpu_count <= 0 || g_hw_gpu_index < 0) return false;
+            ncnn::Net gpu_net;
+            configure_net_options(
+                gpu_net,
+                /*use_vulkan=*/true,
+                /*allow_fp16_storage=*/allow_fp16_storage,
+                /*allow_winograd=*/allow_winograd
+            );
+            if (!load_net_weights(gpu_net, model_id, models_dir, asset_mgr)) return false;
+            const auto in_names = gpu_net.input_names();
+            const auto out_names = gpu_net.output_names();
+            if (in_names.empty() || out_names.empty()) return false;
+
+            VkTileAllocGuard vk_alloc(gpu_net);
+            ncnn::Mat gpu_ref{};
+            double dummy_ms = 0.0;
+            // Warmup compiles Vulkan SPIR-V shaders and primes GPU clocks; retry once on cold init hiccup.
+            if (!run_benchmark_pass(gpu_net, rgb_patch, kDim, kDim, in_names.front(), out_names.front(), gpu_ref, dummy_ms, vk_alloc.blob_alloc, vk_alloc.staging_alloc)) {
+                if (!run_benchmark_pass(gpu_net, rgb_patch, kDim, kDim, in_names.front(), out_names.front(), gpu_ref, dummy_ms, vk_alloc.blob_alloc, vk_alloc.staging_alloc)) {
+                    return false;
+                }
+            }
+            const float diff = compute_mat_mean_abs_diff_255(cpu_ref, gpu_ref);
+            res.gpu_mean_abs_diff = diff;
+            // FP16 Vulkan typically differs by < 2/255 from CPU; reject broken drivers (> 12/255).
+            if (diff < 0.0f || diff > 12.0f) return false;
+
+            std::vector<double> samples;
+            samples.reserve(kRuns);
+            for (int r = 0; r < kRuns; ++r) {
+                ncnn::Mat tmp{};
+                double ms = 0.0;
+                if (!run_benchmark_pass(gpu_net, rgb_patch, kDim, kDim, in_names.front(), out_names.front(), tmp, ms, vk_alloc.blob_alloc, vk_alloc.staging_alloc)) {
+                    return false;
+                }
+                samples.push_back(ms);
+            }
+            std::sort(samples.begin(), samples.end());
+            res.gpu_verified = true;
+            res.gpu_min_ms = static_cast<float>(samples.front());
+            res.gpu_median_ms = static_cast<float>(samples[kRuns / 2]);
+            res.gpu_max_ms = static_cast<float>(samples.back());
+            return true;
+        };
+
+        const bool default_winograd = !is_heavy_rrdb_model(model_id);
+        bool gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, default_winograd);
+        if (!gpu_ok) {
+            // Re-create VkInstance/VkDevice in case a prior heavy upscale triggered VK_ERROR_DEVICE_LOST.
+            recover_gpu_instance_locked();
+            gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, default_winograd);
+        }
+        if (!gpu_ok && default_winograd) {
+            gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, /*allow_winograd=*/false);
+        }
+        if (!gpu_ok && !g_hw_gpu_avoid_fp16) {
+            recover_gpu_instance_locked();
+            gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/false, /*allow_winograd=*/false);
+        }
+        (void)gpu_ok;
+    }
+
+    if (res.gpu_verified && res.gpu_median_ms > 0.0f) {
+        // Require a clear >5% win for GPU to avoid flip-flopping on driver jitter/ties.
+        res.faster_code = (res.gpu_median_ms < res.cpu_median_ms * 0.95f) ? 2 : 1;
+    } else if (has_hw_gpu) {
+        res.faster_code = 3;
+    } else {
+        res.faster_code = 0;
+    }
+    return res;
+#endif
+}
+
+NcnnUpscaleResult run_ncnn_upscale(
+    const RgbaImage& src,
+    const NcnnUpscaleConfig& cfg,
+#ifdef __ANDROID__
+    AAssetManager* asset_mgr,
+#else
+    void* asset_mgr,
+#endif
+    const std::atomic<bool>* cancel_flag,
+    const std::function<void(float)>& on_progress
+) {
+    NcnnUpscaleResult result{};
+#ifndef PURESCALE_ENABLE_NCNN
+    (void)src;
+    (void)cfg;
+    (void)asset_mgr;
+    (void)cancel_flag;
+    (void)on_progress;
+    result.error = "ncnn runtime not linked";
+    return result;
+#else
+    if (src.width <= 0 || src.height <= 0 || src.pixels.empty()) {
+        result.error = "Empty input image";
+        return result;
+    }
+
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    const bool probe_gpu = (cfg.backend == BackendMode::Gpu);
+    if (probe_gpu) {
+        ensure_gpu_initialized_locked();
+    }
+    const bool want_gpu = probe_gpu && g_gpu_count > 0 && g_hw_gpu_index >= 0;
+    const bool is_compact_srvgg =
+        cfg.model_id == "compact_c3" ||
+        cfg.model_id == "compact_c3_x3" ||
+        cfg.model_id == "parimg_compact_2x" ||
+        cfg.model_id == "nomos_uni_2x" ||
+        cfg.model_id == "nomos_uni_otf_2x" ||
+        cfg.model_id == "general_v3" ||
+        cfg.model_id == "general_v3_x3" ||
+        cfg.model_id == "general_wdn_v3" ||
+        cfg.model_id == "clear_reality_v1" ||
+        cfg.model_id == "clear_reality_v1_x3" ||
+        cfg.model_id == "anime_video_v3" ||
+        cfg.model_id == "anime_video_v3_x2" ||
+        cfg.model_id == "anime_video_v3_x3" ||
+        cfg.model_id == "illustrationjanai_span";
+    const bool is_cugan_unet =
+        cfg.model_id == "realcugan_manga" ||
+        cfg.model_id == "realcugan_pro_3x_nodenoise" ||
+        cfg.model_id == "realcugan_pro_3x_denoise" ||
+        cfg.model_id == "realcugan_pro_3x_conservative";
+    const bool is_reorg_esrgan =
+        cfg.model_id == "mangajanai";
+    const bool is_mid_rrdb =
+        cfg.model_id == "x4plus_anime";
+    // Remacri ships as an unfused 1370-layer graph (371 extra ReLU dispatches vs fused 999-layer RRDBs).
+    const bool is_unfused_rrdb =
+        cfg.model_id == "remacri";
+
+    int final_w = src.width;
+    int final_h = src.height;
+    compute_output_size(
+        src.width,
+        src.height,
+        cfg.target_scale,
+        cfg.max_output_dim,
+        final_w,
+        final_h,
+        cfg.max_output_pixels
+    );
+
+    // Pre-scale oversized 3x/4x inputs to match the output MP/dimension budget before running heavy tiling.
+    RgbaImage prescaled_src{};
+    const RgbaImage* active_src = &src;
+    if (cfg.target_scale >= 3 && cfg.net_scale_hint >= 3) {
+        const int pre_w = std::min(src.width, std::max(64, (final_w + cfg.net_scale_hint - 1) / cfg.net_scale_hint));
+        const int pre_h = std::min(src.height, std::max(64, (final_h + cfg.net_scale_hint - 1) / cfg.net_scale_hint));
+        if (pre_w + 64 < src.width || pre_h + 64 < src.height) {
+            resample_lanczos3(src, prescaled_src, pre_w, pre_h, 0.0f, cancel_flag);
+            if (is_cancelled(cancel_flag) || prescaled_src.pixels.empty()) {
+                return result;
+            }
+            active_src = &prescaled_src;
+        }
+    }
+
+    const bool heavy_rrdb = is_heavy_rrdb_model(cfg.model_id);
+    const bool heavy_4x_rrdb = heavy_rrdb && !is_reorg_esrgan && !is_mid_rrdb;
+
+    auto resolve_tile_size = [&](bool use_vulkan, bool eff_fp16, int tile_override) -> int {
+        if (tile_override > 0) return tile_override;
+        if (!use_vulkan) {
+            return is_compact_srvgg
+                ? 256
+                : is_reorg_esrgan
+                    ? 224
+                    : is_cugan_unet
+                        ? 208
+                        : 160;
+        }
+        if (is_compact_srvgg) return eff_fp16 ? 320 : 224;
+        if (is_cugan_unet) return eff_fp16 ? 224 : 160;
+        // Cap 6-block x4plus_anime at 128 on Vulkan so a single VkQueueSubmit finishes without triggering a restart.
+        if (is_mid_rrdb) return eff_fp16 ? 128 : 96;
+        if (is_reorg_esrgan) return eff_fp16 ? 128 : 80;
+        if (is_unfused_rrdb) return eff_fp16 ? 88 : 64;
+        // 23-block fused 4x RRDB: keep single VkQueueSubmit comfortably under Android's GPU watchdog.
+        return eff_fp16 ? 96 : 72;
+    };
+
+    auto try_backend = [&](
+        bool use_vulkan,
+        bool allow_fp16_storage,
+        int tile_override,
+        bool allow_packing = true,
+        bool force_no_winograd = false,
+        bool lightmode = true
+    ) -> bool {
+        const bool eff_fp16 = use_vulkan && allow_fp16_storage && !g_hw_gpu_avoid_fp16;
+        const bool allow_winograd = !force_no_winograd && (!use_vulkan || !heavy_rrdb);
+        const bool cache_hit = g_cached_net.net &&
+            g_cached_net.model_id == cfg.model_id &&
+            g_cached_net.models_dir == cfg.models_dir &&
+            g_cached_net.use_vulkan == use_vulkan &&
+            g_cached_net.allow_fp16_storage == eff_fp16 &&
+            g_cached_net.allow_winograd == allow_winograd &&
+            g_cached_net.allow_packing == allow_packing &&
+            g_cached_net.lightmode == lightmode;
+
+        if (!cache_hit) {
+            clear_cached_net_locked();
+            auto candidate = std::make_unique<ncnn::Net>();
+            configure_net_options(
+                *candidate,
+                use_vulkan,
+                allow_fp16_storage,
+                allow_winograd,
+                allow_packing,
+                lightmode
+            );
+            if (!load_net_weights(*candidate, cfg.model_id, cfg.models_dir, asset_mgr, &result.error)) {
+                PS_LOGW("Weight load failed model=%s vulkan=%d: %s",
+                        cfg.model_id.c_str(), use_vulkan ? 1 : 0, result.error.c_str());
+                return false;
+            }
+            g_cached_net.net = std::move(candidate);
+            g_cached_net.model_id = cfg.model_id;
+            g_cached_net.models_dir = cfg.models_dir;
+            g_cached_net.use_vulkan = use_vulkan;
+            g_cached_net.allow_fp16_storage = eff_fp16;
+            g_cached_net.allow_winograd = allow_winograd;
+            g_cached_net.allow_packing = allow_packing;
+            g_cached_net.lightmode = lightmode;
+        }
+
+        const int tile_size = resolve_tile_size(use_vulkan, eff_fp16, tile_override);
+        RgbaImage net_out{};
+        int net_scale = 1;
+        if (!run_tiled_with_net(
+                *g_cached_net.net,
+                *active_src,
+                tile_size,
+                cfg.pre_padding,
+                cfg.tile_alignment,
+                cfg.net_scale_hint,
+                cancel_flag,
+                on_progress,
+                net_out,
+                net_scale,
+                result.error
+            )) {
+            PS_LOGW("Backend failed model=%s vulkan=%d fp16=%d pack=%d wino=%d lm=%d tile=%d pad=%d: %s",
+                    cfg.model_id.c_str(), use_vulkan ? 1 : 0, eff_fp16 ? 1 : 0,
+                    allow_packing ? 1 : 0, allow_winograd ? 1 : 0, lightmode ? 1 : 0,
+                    tile_size, cfg.pre_padding, result.error.c_str());
+            clear_cached_net_locked();
+            return false;
+        }
+
+        if (net_out.width != final_w || net_out.height != final_h) {
+            resample_lanczos3(net_out, result.image, final_w, final_h, 0.0f, cancel_flag);
+            net_out.pixels.clear();
+            net_out.pixels.shrink_to_fit();
+        } else {
+            result.image = std::move(net_out);
+        }
+        result.net_scale = net_scale;
+        result.used_vulkan = use_vulkan;
+        result.success = !is_cancelled(cancel_flag) && !result.image.pixels.empty();
+        if (!result.success) {
+            clear_cached_net_locked();
+        }
+        return result.success;
+    };
+
+    if (want_gpu) {
+        const int primary_tile = resolve_tile_size(/*use_vulkan=*/true, !g_hw_gpu_avoid_fp16, 0);
+        if (try_backend(true, true, primary_tile)) return result;
+        const bool first_validation_err = (result.error.find("failed validation") != std::string::npos);
+        if (is_cancelled(cancel_flag)) {
+            recover_gpu_instance_locked();
+            return result;
+        }
+
+        // Rebuild Vulkan device after timeout/error and step down tile size before giving up on GPU.
+        recover_gpu_instance_locked();
+        if (g_gpu_count > 0 && g_hw_gpu_index >= 0) {
+            const int step_down_tile = is_unfused_rrdb
+                ? 64
+                : (heavy_4x_rrdb
+                    ? 72
+                    : ((is_reorg_esrgan || is_mid_rrdb) ? 80 : std::max(96, primary_tile / 2)));
+            // Skip smaller-tile FP16 retry on validation corruption since the same shader config will repeat it.
+            if (!first_validation_err && step_down_tile < primary_tile &&
+                try_backend(true, true, step_down_tile)) {
+                return result;
+            }
+            if (is_cancelled(cancel_flag)) {
+                recover_gpu_instance_locked();
+                return result;
+            }
+
+            const int fp32_tile = is_unfused_rrdb
+                ? 64
+                : (heavy_4x_rrdb
+                    ? 72
+                    : (is_reorg_esrgan ? 80 : (is_mid_rrdb ? 96 : std::max(96, step_down_tile))));
+            // Retry Vulkan in FP32 without Winograd to bypass FP16 storage/Winograd driver bugs.
+            if (!g_hw_gpu_avoid_fp16 || !heavy_rrdb) {
+                recover_gpu_instance_locked();
+                if (g_gpu_count > 0 && g_hw_gpu_index >= 0) {
+                    if (try_backend(true, false, fp32_tile, /*allow_packing=*/true, /*force_no_winograd=*/true, /*lightmode=*/true)) {
+                        return result;
+                    }
+                }
+            }
+            if (is_cancelled(cancel_flag)) {
+                recover_gpu_instance_locked();
+                return result;
+            }
+
+            // Final safe Vulkan pass: FP32, no Winograd, unpacked layout, and no blob-reuse lightmode.
+            recover_gpu_instance_locked();
+            if (g_gpu_count > 0 && g_hw_gpu_index >= 0) {
+                if (try_backend(true, false, fp32_tile, /*allow_packing=*/false, /*force_no_winograd=*/true, /*lightmode=*/false)) {
+                    return result;
+                }
+            }
+            if (is_cancelled(cancel_flag)) {
+                recover_gpu_instance_locked();
+                return result;
+            }
+            recover_gpu_instance_locked();
+        }
+        PS_LOGW("Falling back to CPU for model=%s after Vulkan retries failed", cfg.model_id.c_str());
+    }
+    if (!try_backend(false, false, 0, /*allow_packing=*/true, /*force_no_winograd=*/false, /*lightmode=*/true)) {
+        if (!is_cancelled(cancel_flag)) {
+            constexpr int safe_cpu_tile = 128;
+            PS_LOGW("Retrying CPU backend safely model=%s tile=%d (pack=0 wino=0) after: %s",
+                    cfg.model_id.c_str(), safe_cpu_tile, result.error.c_str());
+            if (!try_backend(false, false, safe_cpu_tile, /*allow_packing=*/false, /*force_no_winograd=*/true, /*lightmode=*/true)) {
+                PS_LOGW("CPU backend failed model=%s: %s", cfg.model_id.c_str(), result.error.c_str());
+            }
+        }
+    }
+    return result;
+#endif
+}
+
+} // namespace purescale
