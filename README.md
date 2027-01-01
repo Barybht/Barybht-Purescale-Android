@@ -7,113 +7,82 @@
 ![Native](https://img.shields.io/badge/C%2B%2B17-ncnn%20Vulkan-00897B?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)
 
-On-device neural and DSP image upscaler and signal editor for Android. PureScale pairs a Jetpack Compose Material 3 Expressive interface with a native C++17 core (`PureDSP` + Tencent `ncnn` over Vulkan GPU and OpenMP CPU).
-
-All image enhancement, model inference, signal diagnostics, and gallery exports run locally on the device. Network access is used only when downloading optional model weights.
+On-device neural and DSP image upscaler and signal editor for Android, built with Jetpack Compose (Material 3 Expressive) and a native C++17 core (`PureDSP` + Tencent `ncnn`).
 
 ---
 
 ## Features
 
-- **Three Upscaling Modes**
-  - **Pure DSP (`1x–4x`)**: C++17 Lanczos-3 resampling with anti-ringing clamping plus pre/post-processing filters. Model selection is hidden in this mode.
-  - **Neural AI (`2x`, `3x`, `4x`)**: Direct `ncnn` neural super-resolution using the model's native scale factor. Adjustment tools are bypassed in this mode.
-  - **Hybrid (`2x`, `3x`, `4x`)**: Pre-DSP cleanup, tiled `ncnn` super-resolution, Lanczos-3 target sizing, and post-DSP tone/detail enhancement.
-- **Single & Batch Processing (Up to 4 Images)**
-  - Imports up to 4 images at once using the zero-permission Android Photo Picker (`PickMultipleVisualMedia`).
-  - Simultaneous 4-slot batch queue in the editor with inline add/remove actions, a 2-to-4 step progress bar, and a 2-column result grid.
-- **C++17 Adjustments & Interactive Compare**
-  - **Cleanup**: Denoise (luma/chroma), Fix JPEG (8x8 block seam feathering), and Dehaze (halo-guarded Dark Channel Prior with sky protection).
-  - **Tone & Detail**: Auto Tone, multi-octave Detail sharpening, White Balance (Shades-of-Gray + temperature/tint), and skin-protected Vibrance.
-  - Interactive split-slider comparison and pan/zoom magnifier before and after upscaling.
+- **Upscaling Modes**
+  - **Pure DSP (`1x–4x`)**: Separable C++17 Lanczos-3 resampling with anti-ringing clamping and pre/post filters. Model selection is disabled in this mode.
+  - **Neural AI (`2x`, `3x`, `4x`)**: Tiled `ncnn` super-resolution at the selected model's native scale factor. Adjustment tools are bypassed in this mode.
+  - **Hybrid (`2x`, `3x`, `4x`)**: Pre-DSP cleanup, tiled `ncnn` inference, Lanczos-3 target sizing, and post-DSP tone and detail adjustments.
+- **Single & Batch Processing**
+  - Selects up to 4 images via the Android Photo Picker (`PickMultipleVisualMedia`).
+  - Editor displays all queued thumbnails in a 4-slot bar with per-item focus and removal, a segmented progress bar during execution, and a 2-column result grid.
+- **C++17 Signal Adjustments**
+  - **Cleanup**: Edge-gated luma/chroma denoising, JPEG 8x8 seam feathering, and Dark Channel Prior dehazing with sky protection.
+  - **Tone & Detail**: Auto Tone, multi-octave detail sharpening, Shades-of-Gray white balance with temperature/tint, and skin-protected vibrance.
+  - Real-time 1x preview, split-slider compare, and pan/zoom magnifier.
 - **Signal Diagnostics**
-  - Per-channel RGB and luminance histograms, Haar HH1 MAD noise, Laplacian sharpness variance, Shannon entropy, DCP veiling, and semantic region overlay inspection.
-- **Model Manager & Execution Settings**
-  - 19 bundled lightweight neural presets (~32.9 MB total) plus 9 optional FP16 models (~32 MB each) downloadable over HTTPS with Wi-Fi-only gating, progress tracking, cancellation, and removal.
-  - Automatic GPU-vs-CPU benchmark on first launch (`Vulkan` vs `OpenMP CPU`) with manual override and benchmark re-test in Settings.
-  - Material 3 Expressive adaptive layout for phones, foldables, and tablets, supporting System/Light/Dark themes, Dynamic Wallpaper Color (Android 12+), and Pure Black AMOLED dark surfaces.
-
-- **Export & Format Control**
-  - Saves upscaled images to `Pictures/PureScale` via scoped `MediaStore` as lossless PNG or JPEG (92% quality), preserving GPS EXIF metadata when enabled in Settings.
+  - Displays RGB/luminance histograms, Haar HH1 noise estimates, Laplacian sharpness variance, Shannon entropy, DCP veiling, and semantic region overlays.
+- **Models & Execution**
+  - Ships 19 bundled neural models (~32.9 MB shared weights) plus 9 optional FP16 models (~32 MB each) downloadable over HTTPS with Wi-Fi-only gating.
+  - Benchmarks Vulkan GPU vs. OpenMP CPU on first launch, with manual backend switching and re-testing in Settings.
+  - Exports lossless PNG or 92% quality JPEG to `Pictures/PureScale` via `MediaStore`, with optional GPS EXIF retention.
+  - Adaptive layout for phones, foldables, and tablets with System/Light/Dark themes, Dynamic Color (Android 12+), and Pure Black AMOLED dark surfaces.
 
 ---
 
 ## Processing Pipeline
 
-1. **Pre-DSP (C++17)**: Optional JPEG 8x8 block seam feathering, edge-gated luma/chroma denoising, and halo-guarded Dark Channel Prior dehazing.
-2. **Upscaling**: Tiled `ncnn` super-resolution (`Vulkan` compute on supported hardware GPUs with FP32 arithmetic and automatic `OpenMP CPU` fallback), or direct C++17 separable Lanczos-3 resampling in Pure DSP mode.
-3. **Post-DSP (C++17)**: Shades-of-Gray white balance, temperature/tint, ratio-preserving auto-brighten, multi-octave detail sharpening, and skin-protected vibrance.
+1. **Pre-DSP (`C++17`)**: Optional JPEG deblocking, luma/chroma denoise, and dehaze.
+2. **Upscaling**: Tiled `ncnn` inference (`Vulkan` compute with FP32 arithmetic and automatic `OpenMP CPU` fallback), or Lanczos-3 resampling in Pure DSP mode.
+3. **Post-DSP (`C++17`)**: White balance, auto tone, multi-octave detail sharpening, and vibrance.
 
 ---
 
-## Requirements
+## Build Requirements
 
 | Component | Version / Target |
 |---|---|
-| Minimum Android | Android 8.0 (API 26) |
-| Compile & Target SDK | Android 16 (API 36) |
-| Supported ABIs | `arm64-v8a`, `x86_64` (16 KB page-size aligned) |
-| JDK | Java 21 |
-| Android Gradle Plugin | `9.1.1` |
-| Kotlin | `2.4.21` |
+| Min / Target SDK | API 26 (Android 8.0) / API 36 (Android 16) |
+| ABIs | `arm64-v8a`, `x86_64` (16 KB ELF page alignment) |
+| JDK | 21 |
+| AGP / Kotlin | `9.1.1` / `2.4.21` |
 | NDK / CMake | `28.2.13676358` / `3.22.1` |
-| Inference Runtime | Tencent `ncnn` (`20250916`, Vulkan + OpenMP + SimpleVK) |
+| `ncnn` | `20250916` (Vulkan + OpenMP + SimpleVK) |
 
 ---
 
-## Building from Source
+## Building
 
-### 1. Clone and Restore Debug Keystore
-
-The repository stores the shared debug keystore base64-encoded in `debug.keystore.base64` (`debug.keystore` itself is gitignored). Decode it before running Gradle:
+Gradle reads `debug.keystore` at the repository root (decoded from `debug.keystore.base64` if present, or generated with `keytool` using alias `androiddebugkey` / password `android`).
 
 ```bash
 chmod +x gradlew
-base64 --decode debug.keystore.base64 > debug.keystore
-```
-
-On Windows PowerShell:
-
-```powershell
-[IO.File]::WriteAllBytes("debug.keystore", [Convert]::FromBase64String((Get-Content debug.keystore.base64 -Raw)))
-```
-
-### 2. Build via Android Studio or Gradle
-
-Open the project root in Android Studio (JDK 21 + NDK `28.2.13676358` + CMake `3.22.1` installed via SDK Manager) and run **Build > Make Project**, or build from the command line:
-
-```bash
-# Debug APK
 ./gradlew :app:assembleDebug
-
-# Release APK (R8 minified & resource-shrunk, signed with debugConfig by default)
 ./gradlew :app:assembleRelease
-
-# Android Lint
 ./gradlew :app:lintDebug
 ```
 
-Build outputs are generated at:
-- `app/build/outputs/apk/debug/app-debug.apk`
-- `app/build/outputs/apk/release/app-release.apk`
+Outputs are written to `app/build/outputs/apk/debug/` and `app/build/outputs/apk/release/`.
 
-### 3. Release Signing in GitHub Actions (Optional)
+### CI Signing (`.github/workflows/android-ci.yml`)
 
-By default, [`.github/workflows/android-ci.yml`](./.github/workflows/android-ci.yml) produces a debug-signed release APK (`app-release.apk`). To sign release APKs and `.aab` bundles with your own upload/release key, configure these four repository secrets under **Settings > Secrets and variables > Actions**:
+The GitHub Actions workflow runs debug builds, Android Lint, R8 release builds, and publishes `PureScale-latest.apk` to GitHub Releases. When the repository secrets below are set, release APKs and `.aab` bundles are signed with the provided keystore instead of `debug.keystore`:
 
-| Secret Name | Value |
-|---|---|
-| `SIGNING_KEYSTORE_BASE64` | Base64-encoded `.jks` keystore file |
-| `SIGNING_ALIAS` | Key alias inside the keystore |
-| `SIGNING_STORE_PASSWORD` | Keystore password |
-| `SIGNING_KEY_PASSWORD` | Key password |
+- `SIGNING_KEYSTORE_BASE64`
+- `SIGNING_ALIAS`
+- `SIGNING_STORE_PASSWORD`
+- `SIGNING_KEY_PASSWORD`
 
 ---
 
-## Permissions & Privacy
+## Permissions
 
-- **Media Access**: Uses Android's zero-permission Photo Picker for input selection and scoped `MediaStore` (`Pictures/PureScale`) for saving outputs. No broad storage or media read permissions (`READ_MEDIA_IMAGES`, `READ_EXTERNAL_STORAGE`) are declared.
-- **Network (`INTERNET`, `ACCESS_NETWORK_STATE`)**: Used solely to download optional external neural model weights in **Settings > Models** (with optional Wi-Fi-only restriction).
+- **Media**: Input selection uses Android Photo Picker and output saving uses scoped `MediaStore`. No storage or `READ_MEDIA_*` permissions are requested.
+- **Network (`INTERNET`, `ACCESS_NETWORK_STATE`)**: Used only for downloading optional neural models from **Settings > Models**.
 
 ---
 
@@ -121,7 +90,7 @@ By default, [`.github/workflows/android-ci.yml`](./.github/workflows/android-ci.
 
 ```text
 .
-├── .github/workflows/android-ci.yml   # Debug, lint, R8 release build, signing & Release upload
+├── .github/workflows/android-ci.yml   # Debug, lint, R8 release build, signing, and Release upload
 ├── app/
 │   ├── build.gradle.kts               # Android, NDK/CMake, ABI, R8, and Compose configuration
 │   └── src/main/
@@ -129,15 +98,15 @@ By default, [`.github/workflows/android-ci.yml`](./.github/workflows/android-ci.
 │       ├── assets/models/             # models.json + 19 bundled ncnn weight pairs (.param/.bin)
 │       ├── cpp/
 │       │   ├── CMakeLists.txt
-│       │   ├── jni/purescale_jni.cpp  # JNI bridge with RAII bitmap locking & cancellation
+│       │   ├── jni/purescale_jni.cpp  # JNI bridge with RAII bitmap locking and cancellation
 │       │   ├── puredsp/               # ncnn upscaler, PureDSP filters, Lanczos-3, diagnostics
 │       │   └── third_party/ncnn/      # Prebuilt ncnn libraries (arm64-v8a, x86_64)
 │       ├── java/com/example/
 │       │   ├── MainActivity.kt
 │       │   ├── data/                  # ModelRegistry, ModelDownloader, SettingsRepository
 │       │   ├── dsp/                   # NativeEngine JNI bindings, DspModels, ImageIoHelper
-│       │   └── ui/                    # ViewModel, design tokens, reusable widgets, 11 Compose screens
-│       └── res/                       # Adaptive & legacy icons, splash logo, strings, themes
+│       │   └── ui/                    # ViewModel, design tokens, widgets, 11 Compose screens
+│       └── res/                       # Adaptive/legacy launcher icons, splash logo, strings, themes
 ├── AGENT.md / AGENTS.md / GUARDRAILS.md
 └── gradle/libs.versions.toml
 ```
@@ -146,11 +115,11 @@ By default, [`.github/workflows/android-ci.yml`](./.github/workflows/android-ci.
 
 ## Models (`app/src/main/assets/models/models.json`)
 
-Models are grouped by **Photo**, **Anime**, and **Manga**, and sorted `2x -> 3x -> 4x` in the picker and Model Manager.
+Models are grouped by **Photo**, **Anime**, and **Manga**, ordered `2x -> 3x -> 4x`.
 
-### Bundled Presets (19 Presets, ~32.9 MB Shared Assets)
+### Bundled Presets (19 Presets, ~32.9 MB Total)
 
-| Category | Scale | Model Name | Asset ID | License |
+| Category | Scale | Name | ID | License |
 |---|---|---|---|---|
 | Photo | `2x` | ParimgCompact | `parimg_compact_2x` | CC BY 4.0 |
 | Photo | `2x` | NomosUni Compact | `nomos_uni_2x` | CC BY 4.0 |
@@ -182,8 +151,8 @@ Models are grouped by **Photo**, **Anime**, and **Manga**, and sorted `2x -> 3x 
 
 ## License
 
-PureScale is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](./LICENSE) for the full text.
+PureScale is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](./LICENSE).
 
 Third-party components retain their respective licenses:
 - **Tencent `ncnn`**: BSD-3-Clause
-- **Bundled and downloadable neural model weights**: Individually licensed (`MIT`, `BSD-3-Clause`, `Apache-2.0`, `CC BY 4.0`, `CC BY-NC-SA 4.0`, and `CC BY-NC 4.0`), as listed in the model tables above and in `app/src/main/assets/models/models.json`.
+- **Bundled and downloadable neural model weights**: `MIT`, `BSD-3-Clause`, `Apache-2.0`, `CC BY 4.0`, `CC BY-NC-SA 4.0`, and `CC BY-NC 4.0`, as listed above and in `app/src/main/assets/models/models.json`.
