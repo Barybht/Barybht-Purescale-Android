@@ -1,0 +1,296 @@
+7767517
+294 360
+Input                  in0                      0 1 in0
+Split                  split_in                 1 2 in0 in_main in_base
+BinaryOp               sub_center               1 1 in_main z 0=1 1=1 2=4.500000e-01
+Convolution            head                     1 1 z f_cur 0=64 1=3 4=1 5=1 6=1728
+Split                  split_pre_0              1 2 f_cur pre_0_skip pre_0_in
+Convolution            pre_0_a                  1 1 pre_0_in pre_0_mid 0=64 1=3 4=1 5=1 6=36864 9=1
+Convolution            pre_0_b                  1 1 pre_0_mid pre_0_res 0=64 1=3 4=1 5=1 6=36864
+BinaryOp               add_pre_0                2 1 pre_0_skip pre_0_res pre_0_out 0=0
+Split                  split_f                  1 2 pre_0_out f_skip f_half_in
+Convolution            to_half                  1 1 f_half_in t_in 0=192 1=2 3=2 5=1 6=49152
+Split                  split_t                  1 2 t_in t_skip t_cur
+Split                  split_blk_0_1            1 2 t_cur blk_0_s1 blk_0_r1
+ConvolutionDepthWise   blk_0_dw                 1 1 blk_0_r1 blk_0_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_0_d            1 2 blk_0_d blk_0_dv blk_0_dg
+Convolution            blk_0_val                1 1 blk_0_dv blk_0_v 0=192 1=1 5=1 6=36864
+Convolution            blk_0_gate               1 1 blk_0_dg blk_0_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_0_sig                1 1 blk_0_g0 blk_0_g
+BinaryOp               blk_0_mul                2 1 blk_0_v blk_0_g blk_0_vg 0=2
+Convolution            blk_0_down               1 1 blk_0_vg blk_0_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_0_add1               2 1 blk_0_s1 blk_0_ctx blk_0_x1 0=0
+Split                  split_blk_0_2            1 2 blk_0_x1 blk_0_s2 blk_0_r2
+Convolution            blk_0_local              1 1 blk_0_r2 blk_0_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_0_mix                1 1 blk_0_l blk_0_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_0_add2               2 1 blk_0_s2 blk_0_m blk_0_out 0=0
+Split                  split_blk_1_1            1 2 blk_0_out blk_1_s1 blk_1_r1
+ConvolutionDepthWise   blk_1_dw                 1 1 blk_1_r1 blk_1_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_1_d            1 2 blk_1_d blk_1_dv blk_1_dg
+Convolution            blk_1_val                1 1 blk_1_dv blk_1_v 0=192 1=1 5=1 6=36864
+Convolution            blk_1_gate               1 1 blk_1_dg blk_1_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_1_sig                1 1 blk_1_g0 blk_1_g
+BinaryOp               blk_1_mul                2 1 blk_1_v blk_1_g blk_1_vg 0=2
+Convolution            blk_1_down               1 1 blk_1_vg blk_1_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_1_add1               2 1 blk_1_s1 blk_1_ctx blk_1_x1 0=0
+Split                  split_blk_1_2            1 2 blk_1_x1 blk_1_s2 blk_1_r2
+Convolution            blk_1_local              1 1 blk_1_r2 blk_1_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_1_mix                1 1 blk_1_l blk_1_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_1_add2               2 1 blk_1_s2 blk_1_m blk_1_out 0=0
+Split                  split_blk_2_1            1 2 blk_1_out blk_2_s1 blk_2_r1
+ConvolutionDepthWise   blk_2_dw                 1 1 blk_2_r1 blk_2_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_2_d            1 2 blk_2_d blk_2_dv blk_2_dg
+Convolution            blk_2_val                1 1 blk_2_dv blk_2_v 0=192 1=1 5=1 6=36864
+Convolution            blk_2_gate               1 1 blk_2_dg blk_2_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_2_sig                1 1 blk_2_g0 blk_2_g
+BinaryOp               blk_2_mul                2 1 blk_2_v blk_2_g blk_2_vg 0=2
+Convolution            blk_2_down               1 1 blk_2_vg blk_2_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_2_add1               2 1 blk_2_s1 blk_2_ctx blk_2_x1 0=0
+Split                  split_blk_2_2            1 2 blk_2_x1 blk_2_s2 blk_2_r2
+Convolution            blk_2_local              1 1 blk_2_r2 blk_2_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_2_mix                1 1 blk_2_l blk_2_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_2_add2               2 1 blk_2_s2 blk_2_m blk_2_out 0=0
+Split                  split_blk_3_1            1 2 blk_2_out blk_3_s1 blk_3_r1
+ConvolutionDepthWise   blk_3_dw                 1 1 blk_3_r1 blk_3_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_3_d            1 2 blk_3_d blk_3_dv blk_3_dg
+Convolution            blk_3_val                1 1 blk_3_dv blk_3_v 0=192 1=1 5=1 6=36864
+Convolution            blk_3_gate               1 1 blk_3_dg blk_3_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_3_sig                1 1 blk_3_g0 blk_3_g
+BinaryOp               blk_3_mul                2 1 blk_3_v blk_3_g blk_3_vg 0=2
+Convolution            blk_3_down               1 1 blk_3_vg blk_3_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_3_add1               2 1 blk_3_s1 blk_3_ctx blk_3_x1 0=0
+Split                  split_blk_3_2            1 2 blk_3_x1 blk_3_s2 blk_3_r2
+Convolution            blk_3_local              1 1 blk_3_r2 blk_3_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_3_mix                1 1 blk_3_l blk_3_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_3_add2               2 1 blk_3_s2 blk_3_m blk_3_out 0=0
+Split                  split_blk_4_1            1 2 blk_3_out blk_4_s1 blk_4_r1
+ConvolutionDepthWise   blk_4_dw                 1 1 blk_4_r1 blk_4_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_4_d            1 2 blk_4_d blk_4_dv blk_4_dg
+Convolution            blk_4_val                1 1 blk_4_dv blk_4_v 0=192 1=1 5=1 6=36864
+Convolution            blk_4_gate               1 1 blk_4_dg blk_4_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_4_sig                1 1 blk_4_g0 blk_4_g
+BinaryOp               blk_4_mul                2 1 blk_4_v blk_4_g blk_4_vg 0=2
+Convolution            blk_4_down               1 1 blk_4_vg blk_4_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_4_add1               2 1 blk_4_s1 blk_4_ctx blk_4_x1 0=0
+Split                  split_blk_4_2            1 2 blk_4_x1 blk_4_s2 blk_4_r2
+Convolution            blk_4_local              1 1 blk_4_r2 blk_4_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_4_mix                1 1 blk_4_l blk_4_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_4_add2               2 1 blk_4_s2 blk_4_m blk_4_out 0=0
+Split                  split_blk_5_1            1 2 blk_4_out blk_5_s1 blk_5_r1
+ConvolutionDepthWise   blk_5_dw                 1 1 blk_5_r1 blk_5_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_5_d            1 2 blk_5_d blk_5_dv blk_5_dg
+Convolution            blk_5_val                1 1 blk_5_dv blk_5_v 0=192 1=1 5=1 6=36864
+Convolution            blk_5_gate               1 1 blk_5_dg blk_5_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_5_sig                1 1 blk_5_g0 blk_5_g
+BinaryOp               blk_5_mul                2 1 blk_5_v blk_5_g blk_5_vg 0=2
+Convolution            blk_5_down               1 1 blk_5_vg blk_5_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_5_add1               2 1 blk_5_s1 blk_5_ctx blk_5_x1 0=0
+Split                  split_blk_5_2            1 2 blk_5_x1 blk_5_s2 blk_5_r2
+Convolution            blk_5_local              1 1 blk_5_r2 blk_5_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_5_mix                1 1 blk_5_l blk_5_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_5_add2               2 1 blk_5_s2 blk_5_m blk_5_out 0=0
+Split                  split_blk_6_1            1 2 blk_5_out blk_6_s1 blk_6_r1
+ConvolutionDepthWise   blk_6_dw                 1 1 blk_6_r1 blk_6_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_6_d            1 2 blk_6_d blk_6_dv blk_6_dg
+Convolution            blk_6_val                1 1 blk_6_dv blk_6_v 0=192 1=1 5=1 6=36864
+Convolution            blk_6_gate               1 1 blk_6_dg blk_6_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_6_sig                1 1 blk_6_g0 blk_6_g
+BinaryOp               blk_6_mul                2 1 blk_6_v blk_6_g blk_6_vg 0=2
+Convolution            blk_6_down               1 1 blk_6_vg blk_6_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_6_add1               2 1 blk_6_s1 blk_6_ctx blk_6_x1 0=0
+Split                  split_blk_6_2            1 2 blk_6_x1 blk_6_s2 blk_6_r2
+Convolution            blk_6_local              1 1 blk_6_r2 blk_6_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_6_mix                1 1 blk_6_l blk_6_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_6_add2               2 1 blk_6_s2 blk_6_m blk_6_out 0=0
+Split                  split_blk_7_1            1 2 blk_6_out blk_7_s1 blk_7_r1
+ConvolutionDepthWise   blk_7_dw                 1 1 blk_7_r1 blk_7_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_7_d            1 2 blk_7_d blk_7_dv blk_7_dg
+Convolution            blk_7_val                1 1 blk_7_dv blk_7_v 0=192 1=1 5=1 6=36864
+Convolution            blk_7_gate               1 1 blk_7_dg blk_7_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_7_sig                1 1 blk_7_g0 blk_7_g
+BinaryOp               blk_7_mul                2 1 blk_7_v blk_7_g blk_7_vg 0=2
+Convolution            blk_7_down               1 1 blk_7_vg blk_7_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_7_add1               2 1 blk_7_s1 blk_7_ctx blk_7_x1 0=0
+Split                  split_blk_7_2            1 2 blk_7_x1 blk_7_s2 blk_7_r2
+Convolution            blk_7_local              1 1 blk_7_r2 blk_7_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_7_mix                1 1 blk_7_l blk_7_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_7_add2               2 1 blk_7_s2 blk_7_m blk_7_out 0=0
+Split                  split_blk_8_1            1 2 blk_7_out blk_8_s1 blk_8_r1
+ConvolutionDepthWise   blk_8_dw                 1 1 blk_8_r1 blk_8_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_8_d            1 2 blk_8_d blk_8_dv blk_8_dg
+Convolution            blk_8_val                1 1 blk_8_dv blk_8_v 0=192 1=1 5=1 6=36864
+Convolution            blk_8_gate               1 1 blk_8_dg blk_8_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_8_sig                1 1 blk_8_g0 blk_8_g
+BinaryOp               blk_8_mul                2 1 blk_8_v blk_8_g blk_8_vg 0=2
+Convolution            blk_8_down               1 1 blk_8_vg blk_8_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_8_add1               2 1 blk_8_s1 blk_8_ctx blk_8_x1 0=0
+Split                  split_blk_8_2            1 2 blk_8_x1 blk_8_s2 blk_8_r2
+Convolution            blk_8_local              1 1 blk_8_r2 blk_8_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_8_mix                1 1 blk_8_l blk_8_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_8_add2               2 1 blk_8_s2 blk_8_m blk_8_out 0=0
+Split                  split_blk_9_1            1 2 blk_8_out blk_9_s1 blk_9_r1
+ConvolutionDepthWise   blk_9_dw                 1 1 blk_9_r1 blk_9_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_9_d            1 2 blk_9_d blk_9_dv blk_9_dg
+Convolution            blk_9_val                1 1 blk_9_dv blk_9_v 0=192 1=1 5=1 6=36864
+Convolution            blk_9_gate               1 1 blk_9_dg blk_9_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_9_sig                1 1 blk_9_g0 blk_9_g
+BinaryOp               blk_9_mul                2 1 blk_9_v blk_9_g blk_9_vg 0=2
+Convolution            blk_9_down               1 1 blk_9_vg blk_9_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_9_add1               2 1 blk_9_s1 blk_9_ctx blk_9_x1 0=0
+Split                  split_blk_9_2            1 2 blk_9_x1 blk_9_s2 blk_9_r2
+Convolution            blk_9_local              1 1 blk_9_r2 blk_9_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_9_mix                1 1 blk_9_l blk_9_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_9_add2               2 1 blk_9_s2 blk_9_m blk_9_out 0=0
+Split                  split_blk_10_1           1 2 blk_9_out blk_10_s1 blk_10_r1
+ConvolutionDepthWise   blk_10_dw                1 1 blk_10_r1 blk_10_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_10_d           1 2 blk_10_d blk_10_dv blk_10_dg
+Convolution            blk_10_val               1 1 blk_10_dv blk_10_v 0=192 1=1 5=1 6=36864
+Convolution            blk_10_gate              1 1 blk_10_dg blk_10_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_10_sig               1 1 blk_10_g0 blk_10_g
+BinaryOp               blk_10_mul               2 1 blk_10_v blk_10_g blk_10_vg 0=2
+Convolution            blk_10_down              1 1 blk_10_vg blk_10_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_10_add1              2 1 blk_10_s1 blk_10_ctx blk_10_x1 0=0
+Split                  split_blk_10_2           1 2 blk_10_x1 blk_10_s2 blk_10_r2
+Convolution            blk_10_local             1 1 blk_10_r2 blk_10_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_10_mix               1 1 blk_10_l blk_10_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_10_add2              2 1 blk_10_s2 blk_10_m blk_10_out 0=0
+Split                  split_blk_11_1           1 2 blk_10_out blk_11_s1 blk_11_r1
+ConvolutionDepthWise   blk_11_dw                1 1 blk_11_r1 blk_11_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_11_d           1 2 blk_11_d blk_11_dv blk_11_dg
+Convolution            blk_11_val               1 1 blk_11_dv blk_11_v 0=192 1=1 5=1 6=36864
+Convolution            blk_11_gate              1 1 blk_11_dg blk_11_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_11_sig               1 1 blk_11_g0 blk_11_g
+BinaryOp               blk_11_mul               2 1 blk_11_v blk_11_g blk_11_vg 0=2
+Convolution            blk_11_down              1 1 blk_11_vg blk_11_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_11_add1              2 1 blk_11_s1 blk_11_ctx blk_11_x1 0=0
+Split                  split_blk_11_2           1 2 blk_11_x1 blk_11_s2 blk_11_r2
+Convolution            blk_11_local             1 1 blk_11_r2 blk_11_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_11_mix               1 1 blk_11_l blk_11_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_11_add2              2 1 blk_11_s2 blk_11_m blk_11_out 0=0
+Split                  split_blk_12_1           1 2 blk_11_out blk_12_s1 blk_12_r1
+ConvolutionDepthWise   blk_12_dw                1 1 blk_12_r1 blk_12_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_12_d           1 2 blk_12_d blk_12_dv blk_12_dg
+Convolution            blk_12_val               1 1 blk_12_dv blk_12_v 0=192 1=1 5=1 6=36864
+Convolution            blk_12_gate              1 1 blk_12_dg blk_12_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_12_sig               1 1 blk_12_g0 blk_12_g
+BinaryOp               blk_12_mul               2 1 blk_12_v blk_12_g blk_12_vg 0=2
+Convolution            blk_12_down              1 1 blk_12_vg blk_12_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_12_add1              2 1 blk_12_s1 blk_12_ctx blk_12_x1 0=0
+Split                  split_blk_12_2           1 2 blk_12_x1 blk_12_s2 blk_12_r2
+Convolution            blk_12_local             1 1 blk_12_r2 blk_12_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_12_mix               1 1 blk_12_l blk_12_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_12_add2              2 1 blk_12_s2 blk_12_m blk_12_out 0=0
+Split                  split_blk_13_1           1 2 blk_12_out blk_13_s1 blk_13_r1
+ConvolutionDepthWise   blk_13_dw                1 1 blk_13_r1 blk_13_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_13_d           1 2 blk_13_d blk_13_dv blk_13_dg
+Convolution            blk_13_val               1 1 blk_13_dv blk_13_v 0=192 1=1 5=1 6=36864
+Convolution            blk_13_gate              1 1 blk_13_dg blk_13_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_13_sig               1 1 blk_13_g0 blk_13_g
+BinaryOp               blk_13_mul               2 1 blk_13_v blk_13_g blk_13_vg 0=2
+Convolution            blk_13_down              1 1 blk_13_vg blk_13_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_13_add1              2 1 blk_13_s1 blk_13_ctx blk_13_x1 0=0
+Split                  split_blk_13_2           1 2 blk_13_x1 blk_13_s2 blk_13_r2
+Convolution            blk_13_local             1 1 blk_13_r2 blk_13_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_13_mix               1 1 blk_13_l blk_13_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_13_add2              2 1 blk_13_s2 blk_13_m blk_13_out 0=0
+Split                  split_blk_14_1           1 2 blk_13_out blk_14_s1 blk_14_r1
+ConvolutionDepthWise   blk_14_dw                1 1 blk_14_r1 blk_14_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_14_d           1 2 blk_14_d blk_14_dv blk_14_dg
+Convolution            blk_14_val               1 1 blk_14_dv blk_14_v 0=192 1=1 5=1 6=36864
+Convolution            blk_14_gate              1 1 blk_14_dg blk_14_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_14_sig               1 1 blk_14_g0 blk_14_g
+BinaryOp               blk_14_mul               2 1 blk_14_v blk_14_g blk_14_vg 0=2
+Convolution            blk_14_down              1 1 blk_14_vg blk_14_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_14_add1              2 1 blk_14_s1 blk_14_ctx blk_14_x1 0=0
+Split                  split_blk_14_2           1 2 blk_14_x1 blk_14_s2 blk_14_r2
+Convolution            blk_14_local             1 1 blk_14_r2 blk_14_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_14_mix               1 1 blk_14_l blk_14_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_14_add2              2 1 blk_14_s2 blk_14_m blk_14_out 0=0
+Split                  split_blk_15_1           1 2 blk_14_out blk_15_s1 blk_15_r1
+ConvolutionDepthWise   blk_15_dw                1 1 blk_15_r1 blk_15_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_15_d           1 2 blk_15_d blk_15_dv blk_15_dg
+Convolution            blk_15_val               1 1 blk_15_dv blk_15_v 0=192 1=1 5=1 6=36864
+Convolution            blk_15_gate              1 1 blk_15_dg blk_15_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_15_sig               1 1 blk_15_g0 blk_15_g
+BinaryOp               blk_15_mul               2 1 blk_15_v blk_15_g blk_15_vg 0=2
+Convolution            blk_15_down              1 1 blk_15_vg blk_15_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_15_add1              2 1 blk_15_s1 blk_15_ctx blk_15_x1 0=0
+Split                  split_blk_15_2           1 2 blk_15_x1 blk_15_s2 blk_15_r2
+Convolution            blk_15_local             1 1 blk_15_r2 blk_15_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_15_mix               1 1 blk_15_l blk_15_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_15_add2              2 1 blk_15_s2 blk_15_m blk_15_out 0=0
+Split                  split_blk_16_1           1 2 blk_15_out blk_16_s1 blk_16_r1
+ConvolutionDepthWise   blk_16_dw                1 1 blk_16_r1 blk_16_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_16_d           1 2 blk_16_d blk_16_dv blk_16_dg
+Convolution            blk_16_val               1 1 blk_16_dv blk_16_v 0=192 1=1 5=1 6=36864
+Convolution            blk_16_gate              1 1 blk_16_dg blk_16_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_16_sig               1 1 blk_16_g0 blk_16_g
+BinaryOp               blk_16_mul               2 1 blk_16_v blk_16_g blk_16_vg 0=2
+Convolution            blk_16_down              1 1 blk_16_vg blk_16_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_16_add1              2 1 blk_16_s1 blk_16_ctx blk_16_x1 0=0
+Split                  split_blk_16_2           1 2 blk_16_x1 blk_16_s2 blk_16_r2
+Convolution            blk_16_local             1 1 blk_16_r2 blk_16_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_16_mix               1 1 blk_16_l blk_16_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_16_add2              2 1 blk_16_s2 blk_16_m blk_16_out 0=0
+Split                  split_blk_17_1           1 2 blk_16_out blk_17_s1 blk_17_r1
+ConvolutionDepthWise   blk_17_dw                1 1 blk_17_r1 blk_17_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_17_d           1 2 blk_17_d blk_17_dv blk_17_dg
+Convolution            blk_17_val               1 1 blk_17_dv blk_17_v 0=192 1=1 5=1 6=36864
+Convolution            blk_17_gate              1 1 blk_17_dg blk_17_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_17_sig               1 1 blk_17_g0 blk_17_g
+BinaryOp               blk_17_mul               2 1 blk_17_v blk_17_g blk_17_vg 0=2
+Convolution            blk_17_down              1 1 blk_17_vg blk_17_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_17_add1              2 1 blk_17_s1 blk_17_ctx blk_17_x1 0=0
+Split                  split_blk_17_2           1 2 blk_17_x1 blk_17_s2 blk_17_r2
+Convolution            blk_17_local             1 1 blk_17_r2 blk_17_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_17_mix               1 1 blk_17_l blk_17_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_17_add2              2 1 blk_17_s2 blk_17_m blk_17_out 0=0
+Split                  split_blk_18_1           1 2 blk_17_out blk_18_s1 blk_18_r1
+ConvolutionDepthWise   blk_18_dw                1 1 blk_18_r1 blk_18_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_18_d           1 2 blk_18_d blk_18_dv blk_18_dg
+Convolution            blk_18_val               1 1 blk_18_dv blk_18_v 0=192 1=1 5=1 6=36864
+Convolution            blk_18_gate              1 1 blk_18_dg blk_18_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_18_sig               1 1 blk_18_g0 blk_18_g
+BinaryOp               blk_18_mul               2 1 blk_18_v blk_18_g blk_18_vg 0=2
+Convolution            blk_18_down              1 1 blk_18_vg blk_18_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_18_add1              2 1 blk_18_s1 blk_18_ctx blk_18_x1 0=0
+Split                  split_blk_18_2           1 2 blk_18_x1 blk_18_s2 blk_18_r2
+Convolution            blk_18_local             1 1 blk_18_r2 blk_18_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_18_mix               1 1 blk_18_l blk_18_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_18_add2              2 1 blk_18_s2 blk_18_m blk_18_out 0=0
+Split                  split_blk_19_1           1 2 blk_18_out blk_19_s1 blk_19_r1
+ConvolutionDepthWise   blk_19_dw                1 1 blk_19_r1 blk_19_d 0=192 1=7 4=3 5=1 6=9408 7=192
+Split                  split_blk_19_d           1 2 blk_19_d blk_19_dv blk_19_dg
+Convolution            blk_19_val               1 1 blk_19_dv blk_19_v 0=192 1=1 5=1 6=36864
+Convolution            blk_19_gate              1 1 blk_19_dg blk_19_g0 0=192 1=1 5=1 6=36864
+Sigmoid                blk_19_sig               1 1 blk_19_g0 blk_19_g
+BinaryOp               blk_19_mul               2 1 blk_19_v blk_19_g blk_19_vg 0=2
+Convolution            blk_19_down              1 1 blk_19_vg blk_19_ctx 0=192 1=1 5=1 6=36864
+BinaryOp               blk_19_add1              2 1 blk_19_s1 blk_19_ctx blk_19_x1 0=0
+Split                  split_blk_19_2           1 2 blk_19_x1 blk_19_s2 blk_19_r2
+Convolution            blk_19_local             1 1 blk_19_r2 blk_19_l 0=192 1=3 4=1 5=1 6=331776 9=1
+Convolution            blk_19_mix               1 1 blk_19_l blk_19_m 0=192 1=1 5=1 6=36864
+BinaryOp               blk_19_add2              2 1 blk_19_s2 blk_19_m blk_19_out 0=0
+BinaryOp               add_trunk_skip           2 1 blk_19_out t_skip t_sum 0=0
+Convolution            to_full_conv             1 1 t_sum to_full_c 0=256 1=1 5=1 6=49152
+PixelShuffle           to_full_ps               1 1 to_full_c to_full_out 0=2 1=0
+BinaryOp               add_f_trunk              2 1 f_skip to_full_out f_post_0 0=0
+Split                  split_post_0             1 2 f_post_0 post_0_skip post_0_in
+Convolution            post_0_a                 1 1 post_0_in post_0_mid 0=64 1=3 4=1 5=1 6=36864 9=1
+Convolution            post_0_b                 1 1 post_0_mid post_0_res 0=64 1=3 4=1 5=1 6=36864
+BinaryOp               add_post_0               2 1 post_0_skip post_0_res post_0_out 0=0
+Split                  split_post_1             1 2 post_0_out post_1_skip post_1_in
+Convolution            post_1_a                 1 1 post_1_in post_1_mid 0=64 1=3 4=1 5=1 6=36864 9=1
+Convolution            post_1_b                 1 1 post_1_mid post_1_res 0=64 1=3 4=1 5=1 6=36864
+BinaryOp               add_post_1               2 1 post_1_skip post_1_res post_1_out 0=0
+Convolution            up_0                     1 1 post_1_out up_0_c 0=128 1=3 4=1 5=1 6=73728
+PixelShuffle           up_1_ps                  1 1 up_0_c up_1_p 0=2 1=0
+ReLU                   up_2_relu                1 1 up_1_p up_1_r
+Convolution            up_3                     1 1 up_1_r up_3_c 0=64 1=3 4=1 5=1 6=18432
+PixelShuffle           up_4_ps                  1 1 up_3_c up_4_p 0=2 1=0
+ReLU                   up_5_relu                1 1 up_4_p up_4_r
+Convolution            tail                     1 1 up_4_r residual 0=3 1=3 4=1 5=1 6=432
+Padding                base_pad                 1 1 in_base in_base_pad 0=1 1=1 2=1 3=1 4=1
+Convolution            base_conv                1 1 in_base_pad base_c 0=48 1=3 5=0 6=1296
+PixelShuffle           base_ps                  1 1 base_c base_out 0=4 1=0
+BinaryOp               add_out                  2 1 residual base_out out0 0=0

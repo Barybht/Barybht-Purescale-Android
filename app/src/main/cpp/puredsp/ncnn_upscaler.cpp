@@ -1450,7 +1450,8 @@ NcnnBenchmarkResult run_ncnn_benchmark(
             return true;
         };
 
-        const bool default_winograd = !is_heavy_rrdb_model(model_id);
+        const bool default_winograd =
+            !is_heavy_rrdb_model(model_id) && model_id != "winky_v2_detailed";
         bool gpu_ok = false;
         if (g_hw_gpu_force_safe_vulkan) {
             gpu_ok = try_gpu_benchmark(false, false, false, false, false);
@@ -1544,6 +1545,10 @@ NcnnUpscaleResult run_ncnn_upscale(
         cfg.model_id == "mangajanai";
     const bool is_mid_rrdb =
         cfg.model_id == "x4plus_anime";
+    const bool is_winky_fast =
+        cfg.model_id == "winky_v2_fast";
+    const bool is_winky_detailed =
+        cfg.model_id == "winky_v2_detailed";
     // Remacri ships as an unfused 1370-layer graph (371 extra ReLU dispatches vs fused 999-layer RRDBs).
     const bool is_unfused_rrdb =
         cfg.model_id == "remacri";
@@ -1588,13 +1593,13 @@ NcnnUpscaleResult run_ncnn_upscale(
             if (is_reorg_esrgan) {
                 return (cpu_tier == SocTier::High) ? 256 : ((cpu_tier == SocTier::Mid) ? 224 : 160);
             }
-            if (is_cugan_unet) {
+            if (is_cugan_unet || is_winky_fast) {
                 return (cpu_tier == SocTier::High) ? 240 : ((cpu_tier == SocTier::Mid) ? 208 : 160);
             }
             if (is_unfused_rrdb) {
                 return (cpu_tier == SocTier::High) ? 160 : ((cpu_tier == SocTier::Mid) ? 144 : 112);
             }
-            // x4plus_anime and fused 23-block RRDBs: larger tiles on flagship big-core CPUs reduce border overhead.
+            // x4plus_anime, winky_v2_detailed, and fused 23-block RRDBs: larger tiles on flagship big-core CPUs reduce border overhead.
             return (cpu_tier == SocTier::High) ? 192 : ((cpu_tier == SocTier::Mid) ? 160 : 128);
         }
 
@@ -1603,8 +1608,8 @@ NcnnUpscaleResult run_ncnn_upscale(
         const SocTier gpu_tier = g_hw_gpu_tier;
         if (!eff_fp16) {
             if (is_compact_srvgg) return (gpu_tier == SocTier::High) ? 224 : 192;
-            if (is_cugan_unet) return (gpu_tier == SocTier::High) ? 160 : 144;
-            if (is_mid_rrdb) return (gpu_tier == SocTier::High) ? 96 : 80;
+            if (is_cugan_unet || is_winky_fast) return (gpu_tier == SocTier::High) ? 160 : 144;
+            if (is_mid_rrdb || is_winky_detailed) return (gpu_tier == SocTier::High) ? 96 : 80;
             if (is_reorg_esrgan) return 80;
             if (is_unfused_rrdb) return 64;
             return (gpu_tier == SocTier::High) ? 72 : 64;
@@ -1614,13 +1619,13 @@ NcnnUpscaleResult run_ncnn_upscale(
             if (is_mali) return (gpu_tier == SocTier::High) ? 320 : ((gpu_tier == SocTier::Mid) ? 288 : 224);
             return (gpu_tier == SocTier::High) ? 320 : 256;
         }
-        if (is_cugan_unet) {
+        if (is_cugan_unet || is_winky_fast) {
             if (is_adreno) return (gpu_tier == SocTier::High) ? 256 : ((gpu_tier == SocTier::Mid) ? 224 : 192);
             if (is_mali) return (gpu_tier == SocTier::High) ? 224 : ((gpu_tier == SocTier::Mid) ? 192 : 160);
             return (gpu_tier == SocTier::High) ? 224 : 192;
         }
-        // Keep single VkQueueSubmit safely under mobile watchdog timeouts on heavier RRDB graphs.
-        if (is_mid_rrdb) {
+        // Keep single VkQueueSubmit safely under mobile watchdog timeouts on heavier RRDB and 20-block Winky graphs.
+        if (is_mid_rrdb || is_winky_detailed) {
             if (is_adreno) return (gpu_tier == SocTier::High) ? 160 : ((gpu_tier == SocTier::Mid) ? 128 : 96);
             if (is_mali) return (gpu_tier == SocTier::High) ? 128 : ((gpu_tier == SocTier::Mid) ? 112 : 88);
             return 112;
@@ -1641,6 +1646,7 @@ NcnnUpscaleResult run_ncnn_upscale(
         return (gpu_tier == SocTier::High) ? 96 : 72;
     };
 
+    const bool skip_vk_winograd = heavy_rrdb || is_winky_detailed;
     auto try_backend = [&](
         bool use_vulkan,
         bool allow_fp16_storage,
@@ -1650,7 +1656,7 @@ NcnnUpscaleResult run_ncnn_upscale(
         bool lightmode = true
     ) -> bool {
         const bool eff_fp16 = use_vulkan && allow_fp16_storage && !g_hw_gpu_avoid_fp16;
-        const bool allow_winograd = !force_no_winograd && (!use_vulkan || !heavy_rrdb);
+        const bool allow_winograd = !force_no_winograd && (!use_vulkan || !skip_vk_winograd);
         const bool allow_local_memory = use_vulkan && lightmode &&
             !g_hw_gpu_force_safe_vulkan && !g_hw_gpu_disable_local_memory;
         const bool cache_hit = g_cached_net.net &&
@@ -1757,7 +1763,7 @@ NcnnUpscaleResult run_ncnn_upscale(
                 ? 64
                 : (heavy_4x_rrdb
                     ? 72
-                    : ((is_reorg_esrgan || is_mid_rrdb) ? 80 : std::max(96, primary_tile / 2)));
+                    : ((is_reorg_esrgan || is_mid_rrdb || is_winky_detailed) ? 80 : std::max(96, primary_tile / 2)));
             // Skip smaller-tile FP16 retry on validation corruption since the same shader config will repeat it.
             if (!first_validation_err && step_down_tile < primary_tile &&
                 try_backend(true, true, step_down_tile)) {
@@ -1772,7 +1778,7 @@ NcnnUpscaleResult run_ncnn_upscale(
                 ? 64
                 : (heavy_4x_rrdb
                     ? 72
-                    : (is_reorg_esrgan ? 80 : (is_mid_rrdb ? 96 : std::max(96, step_down_tile))));
+                    : (is_reorg_esrgan ? 80 : ((is_mid_rrdb || is_winky_detailed) ? 96 : std::max(96, step_down_tile))));
             // Retry Vulkan in FP32 without Winograd to bypass FP16 storage/Winograd driver bugs.
             if (!g_hw_gpu_avoid_fp16 || !heavy_rrdb) {
                 recover_gpu_instance_locked();

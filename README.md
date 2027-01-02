@@ -118,7 +118,7 @@ The GitHub Actions workflow runs debug builds, Android Lint, R8 release builds, 
 
 Models are grouped by **Photo**, **Anime**, and **Manga**, ordered `2x -> 3x -> 4x`.
 
-### Bundled Presets (19 Presets, ~32.9 MB Total)
+### Bundled Presets (21 Presets, ~55.6 MB Total)
 
 | Category | Scale | Name | ID | License |
 |---|---|---|---|---|
@@ -132,6 +132,8 @@ Models are grouped by **Photo**, **Anime**, and **Manga**, ordered `2x -> 3x -> 
 | Photo | `4x` | General v3 | `general_v3` | BSD-3-Clause |
 | Photo | `4x` | General WDN v3 | `general_wdn_v3` | BSD-3-Clause |
 | Photo | `4x` | ClearReality V1 | `clear_reality_v1` | Apache-2.0 |
+| Photo | `4x` | Winky v2 Fast | `winky_v2_fast` | Apache-2.0 |
+| Photo | `4x` | Winky v2 Detailed | `winky_v2_detailed` | Apache-2.0 |
 | Anime | `2x` | Anime Video v3 | `anime_video_v3_x2` | BSD-3-Clause |
 | Anime | `2x` | IllustrationJaNai | `illustrationjanai_span` | CC BY-NC-SA 4.0 |
 | Anime | `3x` | Anime Video v3 | `anime_video_v3_x3` | BSD-3-Clause |

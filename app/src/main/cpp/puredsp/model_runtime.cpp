@@ -182,6 +182,18 @@ DspParams params_for_model(const std::string& model_id, int scale, bool grayscal
         p.micro_texture = 0.20f;
         p.structural_clarity = 0.12f;
         p.contour_sharpen = 0.16f;
+    } else if (model_id == "winky_v2_fast") {
+        // Fast photo/face/text model: light chroma cleanup with modest texture and edge lift.
+        p.denoise_chroma = 0.12f;
+        p.micro_texture = 0.16f;
+        p.structural_clarity = 0.10f;
+        p.contour_sharpen = 0.14f;
+    } else if (model_id == "winky_v2_detailed") {
+        // Already sharp on faces, hair, text, and blur repair: restrained Hybrid touch.
+        p.denoise_chroma = 0.08f;
+        p.micro_texture = 0.12f;
+        p.structural_clarity = 0.12f;
+        p.contour_sharpen = 0.08f;
     } else if (model_id == "x4plus") {
         // Trained on heavy compression: gentle JPEG repair + chroma cleanup.
         p.jpeg_repair = 0.16f;
