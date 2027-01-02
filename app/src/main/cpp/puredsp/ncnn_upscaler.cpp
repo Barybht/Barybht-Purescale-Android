@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #ifdef PURESCALE_ENABLE_NCNN
@@ -49,6 +50,7 @@ enum class GpuVendor {
     Unknown,
     Adreno,
     Mali,
+    Xclipse,
     PowerVr,
     Other
 };
@@ -59,19 +61,91 @@ enum class SocTier {
     High
 };
 
+struct VkProfile {
+    bool fp16_storage = false;
+    bool allow_winograd = false;
+    bool allow_packing = false;
+    bool lightmode = false;
+    bool allow_local_memory = false;
+    const char* name = "safe_fp32_unpacked";
+};
+
+inline bool same_vk_profile(const VkProfile& a, const VkProfile& b) {
+    return a.fp16_storage == b.fp16_storage &&
+           a.allow_winograd == b.allow_winograd &&
+           a.allow_packing == b.allow_packing &&
+           a.lightmode == b.lightmode &&
+           a.allow_local_memory == b.allow_local_memory;
+}
+
 std::mutex g_net_mutex;
 std::atomic<bool> g_gpu_initialized{false};
 bool g_vk_instance_created = false;
 int g_gpu_count = 0;
 int g_hw_gpu_index = -1;
 bool g_hw_gpu_avoid_fp16 = false;
+bool g_hw_gpu_support_fp16_uniform = true;
+bool g_hw_gpu_prefer_no_lightmode = false;
 bool g_hw_gpu_force_safe_vulkan = false;
 bool g_hw_gpu_disable_local_memory = false;
+// Learned per-GPU validation overrides survive recover_gpu_instance_locked() so bad rungs are not retried.
+bool g_learned_avoid_fp16 = false;
+bool g_learned_avoid_packing = false;
+std::string g_learned_gpu_name;
+std::unordered_map<std::string, VkProfile> g_verified_vk_profiles;
 GpuVendor g_hw_gpu_vendor = GpuVendor::Unknown;
 SocTier g_hw_gpu_tier = SocTier::Mid;
 std::string g_hw_gpu_name;
 int g_applied_powersave = -1;
 bool g_omp_initialized = false;
+
+std::vector<VkProfile> build_vk_profile_ladder(bool default_winograd) {
+    std::vector<VkProfile> ladder;
+    const bool avoid_fp16 = g_hw_gpu_avoid_fp16 || g_learned_avoid_fp16;
+    const bool avoid_pack = g_hw_gpu_force_safe_vulkan || g_learned_avoid_packing;
+    const bool allow_lmem = !g_hw_gpu_disable_local_memory && !g_hw_gpu_force_safe_vulkan;
+
+    if (g_hw_gpu_force_safe_vulkan) {
+        ladder.push_back(VkProfile{false, false, false, false, false, "safe_fp32_unpacked"});
+        return ladder;
+    }
+
+    if (g_hw_gpu_prefer_no_lightmode) {
+        // Mali-G720: skip lightmode/blob recycling first while keeping FP16 and vec4 packing for speed.
+        if (!avoid_fp16 && !avoid_pack) {
+            if (default_winograd) {
+                ladder.push_back(VkProfile{true, true, true, false, false, "fp16_pack_wino_nolm"});
+            }
+            ladder.push_back(VkProfile{true, false, true, false, false, "fp16_pack_nolm"});
+        }
+        if (!avoid_pack) {
+            ladder.push_back(VkProfile{false, false, true, false, false, "fp32_pack_nolm"});
+        }
+        ladder.push_back(VkProfile{false, false, false, false, false, "safe_fp32_unpacked"});
+        return ladder;
+    }
+
+    if (!avoid_fp16 && !avoid_pack) {
+        ladder.push_back(VkProfile{
+            true,
+            default_winograd,
+            true,
+            true,
+            allow_lmem,
+            default_winograd ? "fp16_pack_wino_lm" : "fp16_pack_lm"
+        });
+        if (default_winograd) {
+            ladder.push_back(VkProfile{true, false, true, true, allow_lmem, "fp16_pack_lm"});
+        }
+        ladder.push_back(VkProfile{true, false, true, false, false, "fp16_pack_nolm"});
+    }
+    if (!avoid_pack) {
+        ladder.push_back(VkProfile{false, false, true, true, false, "fp32_pack_lm"});
+        ladder.push_back(VkProfile{false, false, true, false, false, "fp32_pack_nolm"});
+    }
+    ladder.push_back(VkProfile{false, false, false, false, false, "safe_fp32_unpacked"});
+    return ladder;
+}
 
 struct CachedNetState {
     std::unique_ptr<ncnn::Net> net;
@@ -220,14 +294,25 @@ int parse_gpu_model_number(const std::string& lower, const char* prefix) {
     return found_digit ? value : -1;
 }
 
+int parse_mali_model_number(const std::string& lower) {
+    // Prefer "-g" / " g" delimiters so unrelated 'g' letters (e.g., "google mali-g720") cannot match first.
+    int n = parse_gpu_model_number(lower, "-g");
+    if (n > 0) return n;
+    n = parse_gpu_model_number(lower, " g");
+    if (n > 0) return n;
+    return parse_gpu_model_number(lower, "g");
+}
+
 SocTier detect_cpu_tier() {
+    const int total_cores = ncnn::get_cpu_count();
     const int big_cores = ncnn::get_big_cpu_count();
     const int l3_bytes = ncnn::get_cpu_level3_cache_size();
     // Flagship all-big-core Dimensity 8300-9400 and Snapdragon 8 Gen 2/3/Elite report >= 6 big cores or large L3.
     if (big_cores >= 6 || (big_cores >= 4 && l3_bytes >= 4 * 1024 * 1024)) {
         return SocTier::High;
     }
-    if (big_cores >= 4) {
+    // Include 8-core tri-cluster SoCs with >= 2 MiB L3 in case ncnn classifies only 1 prime core as big.
+    if (big_cores >= 4 || (total_cores >= 8 && l3_bytes >= 2 * 1024 * 1024)) {
         return SocTier::Mid;
     }
     return SocTier::Entry;
@@ -240,13 +325,14 @@ void configure_cpu_runtime_locked() {
     }
     const int big_cores = ncnn::get_big_cpu_count();
     const int little_cores = ncnn::get_little_cpu_count();
-    // Pin OpenMP workers to big cores on hybrid big.LITTLE SoCs so A55 cores do not stall layer barriers.
+    // Pin OpenMP workers to big cores on hybrid big.LITTLE SoCs so little cores do not stall layer barriers.
     const int target_powersave = (big_cores >= 2 && little_cores > 0) ? 2 : 0;
     if (g_applied_powersave != target_powersave) {
         ncnn::set_cpu_powersave(target_powersave);
         g_applied_powersave = target_powersave;
-        PS_LOGI("CPU runtime configured: total=%d big=%d little=%d l2=%d l3=%d powersave=%d",
-                ncnn::get_cpu_count(), big_cores, little_cores,
+        PS_LOGI("CPU runtime configured: total=%d phys_total=%d big=%d phys_big=%d little=%d l2=%d l3=%d powersave=%d",
+                ncnn::get_cpu_count(), ncnn::get_physical_cpu_count(),
+                big_cores, ncnn::get_physical_big_cpu_count(), little_cores,
                 ncnn::get_cpu_level2_cache_size(), ncnn::get_cpu_level3_cache_size(),
                 target_powersave);
     }
@@ -256,6 +342,8 @@ void probe_gpu_devices_locked() {
     g_gpu_count = 0;
     g_hw_gpu_index = -1;
     g_hw_gpu_avoid_fp16 = false;
+    g_hw_gpu_support_fp16_uniform = true;
+    g_hw_gpu_prefer_no_lightmode = false;
     g_hw_gpu_force_safe_vulkan = false;
     g_hw_gpu_disable_local_memory = false;
     g_hw_gpu_vendor = GpuVendor::Unknown;
@@ -290,7 +378,7 @@ void probe_gpu_devices_locked() {
                 if (vid == 0x5143 || gpu_name_lower.find("adreno") != std::string::npos) {
                     g_hw_gpu_vendor = GpuVendor::Adreno;
                     const int adreno_num = parse_gpu_model_number(gpu_name_lower, "adreno");
-                    if (adreno_num >= 730) {
+                    if (adreno_num >= 720) {
                         g_hw_gpu_tier = SocTier::High;
                     } else if (adreno_num >= 640) {
                         g_hw_gpu_tier = SocTier::Mid;
@@ -303,7 +391,7 @@ void probe_gpu_devices_locked() {
                            gpu_name_lower.find("mali") != std::string::npos ||
                            gpu_name_lower.find("immortalis") != std::string::npos) {
                     g_hw_gpu_vendor = GpuVendor::Mali;
-                    const int mali_num = parse_gpu_model_number(gpu_name_lower, "g");
+                    const int mali_num = parse_mali_model_number(gpu_name_lower);
                     if (gpu_name_lower.find("immortalis") != std::string::npos || mali_num >= 710) {
                         g_hw_gpu_tier = SocTier::High;
                     } else if (mali_num >= 610 || mali_num == 68 || mali_num == 77 || mali_num == 78) {
@@ -315,6 +403,11 @@ void probe_gpu_devices_locked() {
                     }
                     // Disable shader local memory on ARM Mali to avoid register spill and barrier bugs.
                     g_hw_gpu_disable_local_memory = true;
+                } else if (vid == 0x144D || vid == 0x1002 ||
+                           gpu_name_lower.find("xclipse") != std::string::npos) {
+                    g_hw_gpu_vendor = GpuVendor::Xclipse;
+                    const int xclipse_num = parse_gpu_model_number(gpu_name_lower, "xclipse");
+                    g_hw_gpu_tier = (xclipse_num >= 920 || xclipse_num < 0) ? SocTier::High : SocTier::Mid;
                 } else if (vid == 0x1010 || gpu_name_lower.find("powervr") != std::string::npos) {
                     g_hw_gpu_vendor = GpuVendor::PowerVr;
                     g_hw_gpu_tier = SocTier::Entry;
@@ -327,23 +420,45 @@ void probe_gpu_devices_locked() {
                     g_hw_gpu_disable_local_memory = true;
                 }
 
-                // ARM Mali-G720 (Dimensity 8400/8500/9300) Vulkan drivers exhibit alternating tile
-                // color/stripe corruption with FP16, blob recycling (lightmode), and local memory shaders.
+                const bool fp16_packed_ok = info.support_fp16_packed();
+                const bool fp16_storage_ok = info.support_fp16_storage();
+                g_hw_gpu_support_fp16_uniform = info.support_fp16_uniform();
+
+                // ARM Mali-G720 (Dimensity 8400/8500/9300) Vulkan drivers can trigger alternating tile
+                // parity corruption under lightmode blob recycling; start without lightmode first so
+                // verified devices keep FP16 and vec4 packing speed, stepping down only on failure.
                 const bool is_mali_g720 = (g_hw_gpu_vendor == GpuVendor::Mali) &&
                     (gpu_name_lower.find("g720") != std::string::npos);
                 // PowerVR (0x1010) triggers lightmode blob-recycling corruption upstream in ncnn (#6935).
                 const bool is_powervr = (g_hw_gpu_vendor == GpuVendor::PowerVr);
-                g_hw_gpu_force_safe_vulkan = is_mali_g720 || is_powervr || info.bug_storage_buffer_no_l1();
-                g_hw_gpu_avoid_fp16 = info.bug_implicit_fp16_arithmetic() ||
+                g_hw_gpu_prefer_no_lightmode = is_mali_g720;
+                g_hw_gpu_force_safe_vulkan = is_powervr || info.bug_storage_buffer_no_l1();
+                g_hw_gpu_avoid_fp16 = !fp16_packed_ok ||
+                    !fp16_storage_ok ||
+                    info.bug_implicit_fp16_arithmetic() ||
                     info.bug_buffer_image_load_zero() ||
                     g_hw_gpu_force_safe_vulkan;
+                if (g_learned_gpu_name != g_hw_gpu_name) {
+                    g_learned_gpu_name = g_hw_gpu_name;
+                    g_learned_avoid_fp16 = false;
+                    g_learned_avoid_packing = false;
+                    g_verified_vk_profiles.clear();
+                }
 
-                PS_LOGI("Vulkan GPU selected: name=%s vendor=%d tier=%d safe=%d avoid_fp16=%d no_lmem=%d shmem=%u",
+                PS_LOGI("Vulkan GPU selected: name=%s vendor=%d tier=%d prefer_nolm=%d safe=%d avoid_fp16=%d fp16=%d/%d/%d bug=%d/%d/%d/%d no_lmem=%d shmem=%u",
                         g_hw_gpu_name.c_str(),
                         static_cast<int>(g_hw_gpu_vendor),
                         static_cast<int>(g_hw_gpu_tier),
+                        g_hw_gpu_prefer_no_lightmode ? 1 : 0,
                         g_hw_gpu_force_safe_vulkan ? 1 : 0,
                         g_hw_gpu_avoid_fp16 ? 1 : 0,
+                        fp16_packed_ok ? 1 : 0,
+                        fp16_storage_ok ? 1 : 0,
+                        g_hw_gpu_support_fp16_uniform ? 1 : 0,
+                        info.bug_storage_buffer_no_l1() ? 1 : 0,
+                        info.bug_corrupted_online_pipeline_cache() ? 1 : 0,
+                        info.bug_implicit_fp16_arithmetic() ? 1 : 0,
+                        info.bug_buffer_image_load_zero() ? 1 : 0,
                         g_hw_gpu_disable_local_memory ? 1 : 0,
                         info.max_shared_memory_size());
             }
@@ -387,10 +502,11 @@ void configure_net_options(
         net.set_vulkan_device(g_hw_gpu_index);
     }
     net.opt.use_vulkan_compute = use_vulkan;
-    const bool use_fp16 = use_vulkan && allow_fp16_storage && !g_hw_gpu_avoid_fp16;
+    const bool use_fp16 = use_vulkan && allow_fp16_storage &&
+        !g_hw_gpu_avoid_fp16 && !g_learned_avoid_fp16;
     net.opt.use_fp16_packed = use_fp16;
     net.opt.use_fp16_storage = use_fp16;
-    net.opt.use_fp16_uniform = use_fp16;
+    net.opt.use_fp16_uniform = use_fp16 && g_hw_gpu_support_fp16_uniform;
     // Keep arithmetic in FP32 to prevent residual skip-branch blackouts on mobile GPU drivers.
     net.opt.use_fp16_arithmetic = false;
     net.opt.use_bf16_storage = false;
@@ -404,16 +520,23 @@ void configure_net_options(
     net.opt.use_subgroup_ops = false;
     net.opt.use_shader_local_memory = use_vulkan && allow_local_memory &&
         !g_hw_gpu_force_safe_vulkan && !g_hw_gpu_disable_local_memory;
-    net.opt.use_local_pool_allocator = true;
+    net.opt.use_local_pool_allocator = !use_vulkan || lightmode;
     net.opt.flush_denormals = 3;
     net.opt.lightmode = lightmode;
     if (!use_vulkan) {
         configure_cpu_runtime_locked();
         const int big_cores = ncnn::get_big_cpu_count();
-        const int raw_threads = (big_cores >= 2) ? big_cores : std::max(1, ncnn::get_cpu_count());
+        const int phys_big = ncnn::get_physical_big_cpu_count();
+        const int phys_total = ncnn::get_physical_cpu_count();
+        int raw_threads = 1;
+        if (big_cores >= 2 && ncnn::get_little_cpu_count() > 0) {
+            raw_threads = (phys_big >= 2) ? phys_big : big_cores;
+        } else {
+            raw_threads = (phys_total > 0) ? phys_total : std::max(1, ncnn::get_cpu_count());
+        }
         net.opt.num_threads = std::min(raw_threads, 8);
         net.opt.openmp_blocktime = 20;
-        net.opt.use_a53_a55_optimized_kernel = (big_cores < 2);
+        // Leave use_a53_a55_optimized_kernel at ncnn's automatic per-core microarchitecture detection.
     }
 }
 
@@ -1127,6 +1250,8 @@ bool run_tiled_with_net(
                     const int samples = std::min(32, ch_out);
                     double out_sum = 0.0;
                     double in_sum = 0.0;
+                    double out_signed[3] = {0.0, 0.0, 0.0};
+                    double in_signed[3] = {0.0, 0.0, 0.0};
                     for (int s = 0; s < samples; ++s) {
                         const int oy = dst_y0 + (s * ch_out) / samples;
                         const int sy = std::clamp(core_y + (s * core_h) / samples, 0, src.height - 1);
@@ -1136,19 +1261,27 @@ bool run_tiled_with_net(
                         const uint8_t* ip_l = src.pixels.data() +
                             (static_cast<size_t>(sy) * static_cast<size_t>(src.width) + static_cast<size_t>(core_x - 1)) * 4;
                         const uint8_t* ip_r = ip_l + 4;
-                        out_sum += (std::abs(int(op_r[0]) - int(op_l[0])) +
-                                    std::abs(int(op_r[1]) - int(op_l[1])) +
-                                    std::abs(int(op_r[2]) - int(op_l[2]))) * (kInv255F / 3.0f);
-                        in_sum += (std::abs(int(ip_r[0]) - int(ip_l[0])) +
-                                   std::abs(int(ip_r[1]) - int(ip_l[1])) +
-                                   std::abs(int(ip_r[2]) - int(ip_l[2]))) * (kInv255F / 3.0f);
+                        for (int c = 0; c < 3; ++c) {
+                            const int od = int(op_r[c]) - int(op_l[c]);
+                            const int id = int(ip_r[c]) - int(ip_l[c]);
+                            out_sum += std::abs(od) * (kInv255F / 3.0f);
+                            in_sum += std::abs(id) * (kInv255F / 3.0f);
+                            out_signed[c] += od * kInv255F;
+                            in_signed[c] += id * kInv255F;
+                        }
                     }
                     const double out_avg = out_sum / samples;
                     const double in_avg = in_sum / samples;
-                    if (out_avg > 0.14 && out_avg > in_avg + 0.11) {
-                        PS_LOGW("Tile validation failed: vertical seam jump in=%.3f out=%.3f tile=(%d,%d)",
-                                in_avg, out_avg, tx, ty);
-                        err = "ncnn tile failed validation [seam_jump_v] (tile=" +
+                    double max_tint_jump = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        max_tint_jump = std::max(max_tint_jump, std::fabs((out_signed[c] - in_signed[c]) / samples));
+                    }
+                    const bool abs_jump = (out_avg > 0.14 && out_avg > in_avg + 0.11);
+                    const bool tint_jump = (max_tint_jump > 0.075 && out_avg > in_avg + 0.055);
+                    if (abs_jump || tint_jump) {
+                        PS_LOGW("Tile validation failed: vertical seam jump in=%.3f out=%.3f tint=%.3f tile=(%d,%d)",
+                                in_avg, out_avg, max_tint_jump, tx, ty);
+                        err = std::string(tint_jump && !abs_jump ? "ncnn tile failed validation [seam_tint_v] (tile=" : "ncnn tile failed validation [seam_jump_v] (tile=") +
                               std::to_string(done_tiles + 1) + "/" + std::to_string(total_tiles) + ")";
                         return false;
                     }
@@ -1159,6 +1292,8 @@ bool run_tiled_with_net(
                     const int samples = std::min(32, cw_out);
                     double out_sum = 0.0;
                     double in_sum = 0.0;
+                    double out_signed[3] = {0.0, 0.0, 0.0};
+                    double in_signed[3] = {0.0, 0.0, 0.0};
                     for (int s = 0; s < samples; ++s) {
                         const int ox = dst_x0 + (s * cw_out) / samples;
                         const int sx = std::clamp(core_x + (s * core_w) / samples, 0, src.width - 1);
@@ -1168,19 +1303,27 @@ bool run_tiled_with_net(
                         const uint8_t* ip_t = src.pixels.data() +
                             (static_cast<size_t>(core_y - 1) * static_cast<size_t>(src.width) + static_cast<size_t>(sx)) * 4;
                         const uint8_t* ip_b = ip_t + static_cast<size_t>(src.width) * 4;
-                        out_sum += (std::abs(int(op_b[0]) - int(op_t[0])) +
-                                    std::abs(int(op_b[1]) - int(op_t[1])) +
-                                    std::abs(int(op_b[2]) - int(op_t[2]))) * (kInv255F / 3.0f);
-                        in_sum += (std::abs(int(ip_b[0]) - int(ip_t[0])) +
-                                   std::abs(int(ip_b[1]) - int(ip_t[1])) +
-                                   std::abs(int(ip_b[2]) - int(ip_t[2]))) * (kInv255F / 3.0f);
+                        for (int c = 0; c < 3; ++c) {
+                            const int od = int(op_b[c]) - int(op_t[c]);
+                            const int id = int(ip_b[c]) - int(ip_t[c]);
+                            out_sum += std::abs(od) * (kInv255F / 3.0f);
+                            in_sum += std::abs(id) * (kInv255F / 3.0f);
+                            out_signed[c] += od * kInv255F;
+                            in_signed[c] += id * kInv255F;
+                        }
                     }
                     const double out_avg = out_sum / samples;
                     const double in_avg = in_sum / samples;
-                    if (out_avg > 0.14 && out_avg > in_avg + 0.11) {
-                        PS_LOGW("Tile validation failed: horizontal seam jump in=%.3f out=%.3f tile=(%d,%d)",
-                                in_avg, out_avg, tx, ty);
-                        err = "ncnn tile failed validation [seam_jump_h] (tile=" +
+                    double max_tint_jump = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        max_tint_jump = std::max(max_tint_jump, std::fabs((out_signed[c] - in_signed[c]) / samples));
+                    }
+                    const bool abs_jump = (out_avg > 0.14 && out_avg > in_avg + 0.11);
+                    const bool tint_jump = (max_tint_jump > 0.075 && out_avg > in_avg + 0.055);
+                    if (abs_jump || tint_jump) {
+                        PS_LOGW("Tile validation failed: horizontal seam jump in=%.3f out=%.3f tint=%.3f tile=(%d,%d)",
+                                in_avg, out_avg, max_tint_jump, tx, ty);
+                        err = std::string(tint_jump && !abs_jump ? "ncnn tile failed validation [seam_tint_h] (tile=" : "ncnn tile failed validation [seam_jump_h] (tile=") +
                               std::to_string(done_tiles + 1) + "/" + std::to_string(total_tiles) + ")";
                         return false;
                     }
@@ -1327,7 +1470,9 @@ NcnnBenchmarkResult run_ncnn_benchmark(
     (void)asset_mgr;
     return res;
 #else
-    constexpr int kDim = 192;
+    // Use 128x128 for heavy graphs (still divisible by 1..64) to avoid watchdog timeouts during benchmarking.
+    const bool heavy_bench_graph = is_heavy_rrdb_model(model_id) || model_id == "winky_v2_detailed";
+    const int kDim = heavy_bench_graph ? 128 : 192;
     constexpr int kRuns = 3;
     std::vector<uint8_t> rgb_patch(static_cast<size_t>(kDim) * kDim * 3);
     for (int y = 0; y < kDim; ++y) {
@@ -1390,23 +1535,18 @@ NcnnBenchmarkResult run_ncnn_benchmark(
     const bool has_hw_gpu = (g_gpu_count > 0 && g_hw_gpu_index >= 0);
     if (has_hw_gpu) {
         res.gpu_device_name = g_hw_gpu_name;
-        auto try_gpu_benchmark = [&](
-            bool allow_fp16_storage,
-            bool allow_winograd,
-            bool allow_packing = true,
-            bool lightmode = true,
-            bool allow_local_memory = true
-        ) -> bool {
+        auto try_gpu_benchmark = [&](const VkProfile& prof, bool& out_accuracy_fail) -> bool {
+            out_accuracy_fail = false;
             if (g_gpu_count <= 0 || g_hw_gpu_index < 0) return false;
             ncnn::Net gpu_net;
             configure_net_options(
                 gpu_net,
                 /*use_vulkan=*/true,
-                /*allow_fp16_storage=*/allow_fp16_storage,
-                /*allow_winograd=*/allow_winograd,
-                /*allow_packing=*/allow_packing,
-                /*lightmode=*/lightmode,
-                /*allow_local_memory=*/allow_local_memory
+                prof.fp16_storage,
+                prof.allow_winograd,
+                prof.allow_packing,
+                prof.lightmode,
+                prof.allow_local_memory
             );
             if (!load_net_weights(gpu_net, model_id, models_dir, asset_mgr)) return false;
             const auto in_names = gpu_net.input_names();
@@ -1424,8 +1564,13 @@ NcnnBenchmarkResult run_ncnn_benchmark(
             }
             float worst_diff = compute_mat_mean_abs_diff_255(cpu_ref, gpu_ref);
             res.gpu_mean_abs_diff = worst_diff;
-            // FP16 Vulkan typically differs by < 2/255 from CPU; reject broken drivers (> 12/255).
-            if (worst_diff < 0.0f || worst_diff > 12.0f) return false;
+            // FP16 Vulkan typically differs by < 2/255 from CPU; reject broken drivers (> 8/255).
+            if (worst_diff < 0.0f || worst_diff > 8.0f) {
+                out_accuracy_fail = true;
+                PS_LOGW("Benchmark profile rejected (accuracy diff=%.2f) model=%s profile=%s",
+                        worst_diff, model_id.c_str(), prof.name);
+                return false;
+            }
 
             std::vector<double> samples;
             samples.reserve(kRuns);
@@ -1439,7 +1584,12 @@ NcnnBenchmarkResult run_ncnn_benchmark(
                 const float run_diff = compute_mat_mean_abs_diff_255(cpu_ref, tmp);
                 worst_diff = std::max(worst_diff, run_diff);
                 res.gpu_mean_abs_diff = worst_diff;
-                if (run_diff < 0.0f || run_diff > 12.0f) return false;
+                if (run_diff < 0.0f || run_diff > 8.0f) {
+                    out_accuracy_fail = true;
+                    PS_LOGW("Benchmark profile rejected on pass %d (diff=%.2f) model=%s profile=%s",
+                            r + 1, run_diff, model_id.c_str(), prof.name);
+                    return false;
+                }
                 samples.push_back(ms);
             }
             std::sort(samples.begin(), samples.end());
@@ -1452,27 +1602,65 @@ NcnnBenchmarkResult run_ncnn_benchmark(
 
         const bool default_winograd =
             !is_heavy_rrdb_model(model_id) && model_id != "winky_v2_detailed";
+        const std::vector<VkProfile> ladder = build_vk_profile_ladder(default_winograd);
         bool gpu_ok = false;
-        if (g_hw_gpu_force_safe_vulkan) {
-            gpu_ok = try_gpu_benchmark(false, false, false, false, false);
-        } else {
-            gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, default_winograd);
-            if (!gpu_ok) {
-                // Re-create VkInstance/VkDevice in case a prior heavy upscale triggered VK_ERROR_DEVICE_LOST.
+        int fp16_rungs_in_ladder = 0;
+        int fp32_pack_rungs_in_ladder = 0;
+        for (const VkProfile& p : ladder) {
+            if (p.fp16_storage) ++fp16_rungs_in_ladder;
+            else if (p.allow_packing) ++fp32_pack_rungs_in_ladder;
+        }
+        int fp16_acc_fails = 0;
+        int fp32_pack_acc_fails = 0;
+        bool fp16_passed = false;
+        bool pack_passed = false;
+
+        for (size_t i = 0; i < ladder.size(); ++i) {
+            const VkProfile& prof = ladder[i];
+            bool acc_fail = false;
+            if (try_gpu_benchmark(prof, acc_fail)) {
+                if (prof.fp16_storage) fp16_passed = true;
+                if (prof.allow_packing) pack_passed = true;
+                g_verified_vk_profiles[model_id] = prof;
+                PS_LOGI("Benchmark verified GPU profile model=%s profile=%s dim=%d median=%.1fms diff=%.2f",
+                        model_id.c_str(), prof.name, kDim, res.gpu_median_ms, res.gpu_mean_abs_diff);
+                gpu_ok = true;
+                break;
+            }
+            if (acc_fail) {
+                if (prof.fp16_storage) ++fp16_acc_fails;
+                else if (prof.allow_packing) ++fp32_pack_acc_fails;
+            } else if (i == 0) {
+                // Recover VkInstance once if the primary profile hit a transient VK_ERROR_DEVICE_LOST.
                 recover_gpu_instance_locked();
-                gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, default_winograd);
+                if (try_gpu_benchmark(prof, acc_fail)) {
+                    if (prof.fp16_storage) fp16_passed = true;
+                    if (prof.allow_packing) pack_passed = true;
+                    g_verified_vk_profiles[model_id] = prof;
+                    PS_LOGI("Benchmark verified GPU profile model=%s profile=%s dim=%d median=%.1fms diff=%.2f",
+                            model_id.c_str(), prof.name, kDim, res.gpu_median_ms, res.gpu_mean_abs_diff);
+                    gpu_ok = true;
+                    break;
+                }
+                if (acc_fail) {
+                    if (prof.fp16_storage) ++fp16_acc_fails;
+                    else if (prof.allow_packing) ++fp32_pack_acc_fails;
+                }
             }
-            if (!gpu_ok && default_winograd) {
-                gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/true, /*allow_winograd=*/false);
-            }
-            if (!gpu_ok && !g_hw_gpu_avoid_fp16) {
+            if (!acc_fail && i + 1 < ladder.size()) {
                 recover_gpu_instance_locked();
-                gpu_ok = try_gpu_benchmark(/*allow_fp16_storage=*/false, /*allow_winograd=*/false);
             }
-            if (!gpu_ok) {
-                recover_gpu_instance_locked();
-                gpu_ok = try_gpu_benchmark(false, false, false, false, false);
-            }
+        }
+        // Only disable FP16/packing globally when every rung in that tier genuinely failed accuracy checks.
+        if (gpu_ok && !fp16_passed && fp16_rungs_in_ladder > 0 && fp16_acc_fails == fp16_rungs_in_ladder) {
+            g_learned_avoid_fp16 = true;
+            PS_LOGW("GPU %s failed all FP16 accuracy checks; skipping FP16 on future runs",
+                    g_hw_gpu_name.c_str());
+        }
+        if (gpu_ok && !pack_passed && fp32_pack_rungs_in_ladder > 0 && fp32_pack_acc_fails == fp32_pack_rungs_in_ladder) {
+            g_learned_avoid_packing = true;
+            PS_LOGW("GPU %s failed all packed FP32 accuracy checks; skipping packing on future runs",
+                    g_hw_gpu_name.c_str());
         }
         (void)gpu_ok;
     }
@@ -1512,6 +1700,13 @@ NcnnUpscaleResult run_ncnn_upscale(
 #else
     if (src.width <= 0 || src.height <= 0 || src.pixels.empty()) {
         result.error = "Empty input image";
+        return result;
+    }
+    const size_t src_w = static_cast<size_t>(src.width);
+    const size_t src_h = static_cast<size_t>(src.height);
+    if (src_w > (std::numeric_limits<size_t>::max() / 4) / src_h ||
+        src.pixels.size() < src_w * src_h * 4) {
+        result.error = "Invalid input image buffer";
         return result;
     }
 
@@ -1573,7 +1768,11 @@ NcnnUpscaleResult run_ncnn_upscale(
         const int pre_h = std::min(src.height, std::max(64, (final_h + cfg.net_scale_hint - 1) / cfg.net_scale_hint));
         if (pre_w + 64 < src.width || pre_h + 64 < src.height) {
             resample_lanczos3(src, prescaled_src, pre_w, pre_h, 0.0f, cancel_flag);
-            if (is_cancelled(cancel_flag) || prescaled_src.pixels.empty()) {
+            const size_t pw_sz = prescaled_src.width > 0 ? static_cast<size_t>(prescaled_src.width) : 0;
+            const size_t ph_sz = prescaled_src.height > 0 ? static_cast<size_t>(prescaled_src.height) : 0;
+            if (is_cancelled(cancel_flag) || pw_sz == 0 || ph_sz == 0 ||
+                pw_sz > (std::numeric_limits<size_t>::max() / 4) / ph_sz ||
+                prescaled_src.pixels.size() < pw_sz * ph_sz * 4) {
                 return result;
             }
             active_src = &prescaled_src;
@@ -1603,7 +1802,8 @@ NcnnUpscaleResult run_ncnn_upscale(
             return (cpu_tier == SocTier::High) ? 192 : ((cpu_tier == SocTier::Mid) ? 160 : 128);
         }
 
-        const bool is_adreno = (g_hw_gpu_vendor == GpuVendor::Adreno);
+        const bool is_adreno_or_xclipse =
+            (g_hw_gpu_vendor == GpuVendor::Adreno || g_hw_gpu_vendor == GpuVendor::Xclipse);
         const bool is_mali = (g_hw_gpu_vendor == GpuVendor::Mali);
         const SocTier gpu_tier = g_hw_gpu_tier;
         if (!eff_fp16) {
@@ -1615,33 +1815,33 @@ NcnnUpscaleResult run_ncnn_upscale(
             return (gpu_tier == SocTier::High) ? 72 : 64;
         }
         if (is_compact_srvgg) {
-            if (is_adreno) return (gpu_tier == SocTier::High) ? 384 : ((gpu_tier == SocTier::Mid) ? 320 : 256);
+            if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 384 : ((gpu_tier == SocTier::Mid) ? 320 : 256);
             if (is_mali) return (gpu_tier == SocTier::High) ? 320 : ((gpu_tier == SocTier::Mid) ? 288 : 224);
             return (gpu_tier == SocTier::High) ? 320 : 256;
         }
         if (is_cugan_unet || is_winky_fast) {
-            if (is_adreno) return (gpu_tier == SocTier::High) ? 256 : ((gpu_tier == SocTier::Mid) ? 224 : 192);
+            if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 256 : ((gpu_tier == SocTier::Mid) ? 224 : 192);
             if (is_mali) return (gpu_tier == SocTier::High) ? 224 : ((gpu_tier == SocTier::Mid) ? 192 : 160);
             return (gpu_tier == SocTier::High) ? 224 : 192;
         }
         // Keep single VkQueueSubmit safely under mobile watchdog timeouts on heavier RRDB and 20-block Winky graphs.
         if (is_mid_rrdb || is_winky_detailed) {
-            if (is_adreno) return (gpu_tier == SocTier::High) ? 160 : ((gpu_tier == SocTier::Mid) ? 128 : 96);
+            if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 160 : ((gpu_tier == SocTier::Mid) ? 128 : 96);
             if (is_mali) return (gpu_tier == SocTier::High) ? 128 : ((gpu_tier == SocTier::Mid) ? 112 : 88);
             return 112;
         }
         if (is_reorg_esrgan) {
-            if (is_adreno) return (gpu_tier == SocTier::High) ? 160 : ((gpu_tier == SocTier::Mid) ? 128 : 96);
+            if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 160 : ((gpu_tier == SocTier::Mid) ? 128 : 96);
             if (is_mali) return (gpu_tier == SocTier::High) ? 128 : ((gpu_tier == SocTier::Mid) ? 112 : 80);
             return 112;
         }
         if (is_unfused_rrdb) {
-            if (is_adreno) return (gpu_tier == SocTier::High) ? 96 : ((gpu_tier == SocTier::Mid) ? 80 : 64);
+            if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 96 : ((gpu_tier == SocTier::Mid) ? 80 : 64);
             if (is_mali) return (gpu_tier == SocTier::High) ? 88 : ((gpu_tier == SocTier::Mid) ? 72 : 64);
             return 72;
         }
         // 23-block fused 4x RRDB: balanced between watchdog safety and fewer tile boundaries.
-        if (is_adreno) return (gpu_tier == SocTier::High) ? 112 : ((gpu_tier == SocTier::Mid) ? 96 : 72);
+        if (is_adreno_or_xclipse) return (gpu_tier == SocTier::High) ? 112 : ((gpu_tier == SocTier::Mid) ? 96 : 72);
         if (is_mali) return (gpu_tier == SocTier::High) ? 96 : ((gpu_tier == SocTier::Mid) ? 80 : 64);
         return (gpu_tier == SocTier::High) ? 96 : 72;
     };
@@ -1653,11 +1853,13 @@ NcnnUpscaleResult run_ncnn_upscale(
         int tile_override,
         bool allow_packing = true,
         bool force_no_winograd = false,
-        bool lightmode = true
+        bool lightmode = true,
+        bool request_local_memory = true
     ) -> bool {
-        const bool eff_fp16 = use_vulkan && allow_fp16_storage && !g_hw_gpu_avoid_fp16;
+        const bool eff_fp16 = use_vulkan && allow_fp16_storage &&
+            !g_hw_gpu_avoid_fp16 && !g_learned_avoid_fp16;
         const bool allow_winograd = !force_no_winograd && (!use_vulkan || !skip_vk_winograd);
-        const bool allow_local_memory = use_vulkan && lightmode &&
+        const bool allow_local_memory = use_vulkan && lightmode && request_local_memory &&
             !g_hw_gpu_force_safe_vulkan && !g_hw_gpu_disable_local_memory;
         const bool cache_hit = g_cached_net.net &&
             g_cached_net.model_id == cfg.model_id &&
@@ -1713,10 +1915,10 @@ NcnnUpscaleResult run_ncnn_upscale(
                 net_scale,
                 result.error
             )) {
-            PS_LOGW("Backend failed model=%s vulkan=%d fp16=%d pack=%d wino=%d lm=%d tile=%d pad=%d: %s",
+            PS_LOGW("Backend failed model=%s vulkan=%d fp16=%d pack=%d wino=%d lm=%d lmem=%d tile=%d pad=%d: %s",
                     cfg.model_id.c_str(), use_vulkan ? 1 : 0, eff_fp16 ? 1 : 0,
                     allow_packing ? 1 : 0, allow_winograd ? 1 : 0, lightmode ? 1 : 0,
-                    tile_size, cfg.pre_padding, result.error.c_str());
+                    allow_local_memory ? 1 : 0, tile_size, cfg.pre_padding, result.error.c_str());
             clear_cached_net_locked();
             return false;
         }
@@ -1738,73 +1940,137 @@ NcnnUpscaleResult run_ncnn_upscale(
     };
 
     if (want_gpu) {
-        const bool safe_vk_only = g_hw_gpu_force_safe_vulkan;
-        const int primary_tile = resolve_tile_size(/*use_vulkan=*/true, !g_hw_gpu_avoid_fp16, 0);
-        if (try_backend(
-                true,
-                !safe_vk_only,
-                primary_tile,
-                /*allow_packing=*/!safe_vk_only,
-                /*force_no_winograd=*/safe_vk_only,
-                /*lightmode=*/!safe_vk_only
-            )) {
-            return result;
-        }
-        const bool first_validation_err = (result.error.find("failed validation") != std::string::npos);
-        if (is_cancelled(cancel_flag)) {
-            recover_gpu_instance_locked();
-            return result;
+        std::vector<VkProfile> ladder = build_vk_profile_ladder(!skip_vk_winograd);
+        bool has_cached = false;
+        VkProfile cached_pref{};
+        // Move the previously verified profile for this model to the front so fast clean paths run immediately.
+        const auto cached_it = g_verified_vk_profiles.find(cfg.model_id);
+        if (cached_it != g_verified_vk_profiles.end()) {
+            has_cached = true;
+            cached_pref = cached_it->second;
+            const auto found = std::find_if(ladder.begin(), ladder.end(), [&](const VkProfile& p) {
+                return same_vk_profile(p, cached_pref);
+            });
+            if (found != ladder.end() && found != ladder.begin()) {
+                VkProfile chosen = *found;
+                ladder.erase(found);
+                ladder.insert(ladder.begin(), chosen);
+            }
         }
 
-        // Rebuild Vulkan device after timeout/error and step down tile size before giving up on GPU.
-        recover_gpu_instance_locked();
-        if (!safe_vk_only && g_gpu_count > 0 && g_hw_gpu_index >= 0) {
-            const int step_down_tile = is_unfused_rrdb
-                ? 64
-                : (heavy_4x_rrdb
-                    ? 72
-                    : ((is_reorg_esrgan || is_mid_rrdb || is_winky_detailed) ? 80 : std::max(96, primary_tile / 2)));
-            // Skip smaller-tile FP16 retry on validation corruption since the same shader config will repeat it.
-            if (!first_validation_err && step_down_tile < primary_tile &&
-                try_backend(true, true, step_down_tile)) {
+        int fp16_rungs_in_ladder = 0;
+        int fp32_pack_rungs_in_ladder = 0;
+        for (const VkProfile& p : ladder) {
+            if (p.fp16_storage) ++fp16_rungs_in_ladder;
+            else if (p.allow_packing) ++fp32_pack_rungs_in_ladder;
+        }
+        int fp16_val_fails = 0;
+        int fp32_pack_val_fails = 0;
+        bool any_val_err = false;
+        bool any_non_val_fail = false;
+        bool tried_step_down_fp16 = false;
+        bool tried_step_down_fp32 = false;
+
+        auto record_verified_profile = [&](const VkProfile& prof) {
+            // Avoid permanently pinning a slower profile solely due to a transient OOM/timeout on one image.
+            if (!any_non_val_fail || any_val_err) {
+                g_verified_vk_profiles[cfg.model_id] = prof;
+            }
+            if (!prof.fp16_storage && fp16_rungs_in_ladder > 0 && fp16_val_fails == fp16_rungs_in_ladder) {
+                g_learned_avoid_fp16 = true;
+                PS_LOGW("GPU %s failed all FP16 validation rungs; skipping FP16 on future runs",
+                        g_hw_gpu_name.c_str());
+            }
+            if (!prof.allow_packing && fp32_pack_rungs_in_ladder > 0 && fp32_pack_val_fails == fp32_pack_rungs_in_ladder) {
+                g_learned_avoid_packing = true;
+                PS_LOGW("GPU %s failed all packed FP32 validation rungs; skipping packing on future runs",
+                        g_hw_gpu_name.c_str());
+            }
+        };
+
+        for (size_t i = 0; i < ladder.size(); ++i) {
+            if (g_gpu_count <= 0 || g_hw_gpu_index < 0) break;
+            const VkProfile& prof = ladder[i];
+
+            const int primary_tile = resolve_tile_size(/*use_vulkan=*/true, prof.fp16_storage, 0);
+            if (try_backend(
+                    true,
+                    prof.fp16_storage,
+                    primary_tile,
+                    prof.allow_packing,
+                    !prof.allow_winograd,
+                    prof.lightmode,
+                    prof.allow_local_memory
+                )) {
+                record_verified_profile(prof);
                 return result;
             }
+
             if (is_cancelled(cancel_flag)) {
                 recover_gpu_instance_locked();
                 return result;
             }
 
-            const int fp32_tile = is_unfused_rrdb
-                ? 64
-                : (heavy_4x_rrdb
-                    ? 72
-                    : (is_reorg_esrgan ? 80 : ((is_mid_rrdb || is_winky_detailed) ? 96 : std::max(96, step_down_tile))));
-            // Retry Vulkan in FP32 without Winograd to bypass FP16 storage/Winograd driver bugs.
-            if (!g_hw_gpu_avoid_fp16 || !heavy_rrdb) {
-                recover_gpu_instance_locked();
-                if (g_gpu_count > 0 && g_hw_gpu_index >= 0) {
-                    if (try_backend(true, false, fp32_tile, /*allow_packing=*/true, /*force_no_winograd=*/true, /*lightmode=*/true)) {
+            const bool is_val_err = (result.error.find("failed validation") != std::string::npos);
+            if (is_val_err) {
+                any_val_err = true;
+                if (has_cached && same_vk_profile(prof, cached_pref)) {
+                    g_verified_vk_profiles.erase(cfg.model_id);
+                    has_cached = false;
+                }
+                if (prof.fp16_storage) ++fp16_val_fails;
+                else if (prof.allow_packing) ++fp32_pack_val_fails;
+                // Skip stepping down tile size on corruption since the shader configuration will repeat it.
+                continue;
+            }
+            any_non_val_fail = true;
+
+            // Rebuild Vulkan device after timeout/OOM and try a smaller tile once per precision tier.
+            recover_gpu_instance_locked();
+            if (g_gpu_count <= 0 || g_hw_gpu_index < 0) break;
+
+            const bool can_step_down = prof.fp16_storage ? !tried_step_down_fp16 : !tried_step_down_fp32;
+            if (can_step_down) {
+                const int step_down_tile = is_unfused_rrdb
+                    ? 64
+                    : (heavy_4x_rrdb
+                        ? 72
+                        : ((is_reorg_esrgan || is_mid_rrdb || is_winky_detailed)
+                            ? (prof.fp16_storage ? 80 : 64)
+                            : std::max(96, primary_tile / 2)));
+                if (step_down_tile < primary_tile) {
+                    if (prof.fp16_storage) tried_step_down_fp16 = true;
+                    else tried_step_down_fp32 = true;
+                    if (try_backend(
+                            true,
+                            prof.fp16_storage,
+                            step_down_tile,
+                            prof.allow_packing,
+                            !prof.allow_winograd,
+                            prof.lightmode,
+                            prof.allow_local_memory
+                        )) {
+                        record_verified_profile(prof);
                         return result;
+                    }
+                    if (is_cancelled(cancel_flag)) {
+                        recover_gpu_instance_locked();
+                        return result;
+                    }
+                    const bool step_val_err = (result.error.find("failed validation") != std::string::npos);
+                    if (step_val_err) {
+                        any_val_err = true;
+                        if (has_cached && same_vk_profile(prof, cached_pref)) {
+                            g_verified_vk_profiles.erase(cfg.model_id);
+                            has_cached = false;
+                        }
+                        if (prof.fp16_storage) ++fp16_val_fails;
+                        else if (prof.allow_packing) ++fp32_pack_val_fails;
+                    } else {
+                        recover_gpu_instance_locked();
                     }
                 }
             }
-            if (is_cancelled(cancel_flag)) {
-                recover_gpu_instance_locked();
-                return result;
-            }
-
-            // Final safe Vulkan pass: FP32, no Winograd, unpacked layout, and no blob-reuse lightmode.
-            recover_gpu_instance_locked();
-            if (g_gpu_count > 0 && g_hw_gpu_index >= 0) {
-                if (try_backend(true, false, fp32_tile, /*allow_packing=*/false, /*force_no_winograd=*/true, /*lightmode=*/false)) {
-                    return result;
-                }
-            }
-            if (is_cancelled(cancel_flag)) {
-                recover_gpu_instance_locked();
-                return result;
-            }
-            recover_gpu_instance_locked();
         }
         PS_LOGW("Falling back to CPU for model=%s after Vulkan retries failed", cfg.model_id.c_str());
     }
