@@ -108,6 +108,7 @@ The GitHub Actions workflow runs debug builds, Android Lint, R8 release builds, 
 │       │   └── ui/                    # ViewModel, design tokens, widgets, 11 Compose screens
 │       └── res/                       # Adaptive/legacy launcher icons, splash logo, strings, themes
 ├── AGENT.md / AGENTS.md / GUARDRAILS.md
+├── model-backups/                     # Backup copies of the 9 optional FP16 models + SHA256SUMS.txt
 └── gradle/libs.versions.toml
 ```
 
@@ -142,6 +143,8 @@ Models are grouped by **Photo**, **Anime**, and **Manga**, ordered `2x -> 3x -> 
 | Manga | `3x` | Real-CUGAN Pro Conservative | `realcugan_pro_3x_conservative` | MIT |
 
 ### Optional Downloadable Models (9 FP16 Models, ~32 MB Each)
+
+Backup `.param`/`.bin` pairs and `SHA256SUMS.txt` are stored in [`model-backups/`](./model-backups/) (kept outside `app/src/main/assets/` to avoid inflating APK size).
 
 - **Photo (`4x`)**: `x4plus` (BSD-3-Clause), `nomos8k_sc` (CC BY 4.0), `lsdir_plus_c` (CC BY 4.0), `remacri` (CC BY-NC-SA 4.0), `ultrasharp` (CC BY-NC-SA 4.0)
 - **Anime (`4x`)**: `hfa2k` (CC BY 4.0), `animesharp` (CC BY-NC-SA 4.0)
