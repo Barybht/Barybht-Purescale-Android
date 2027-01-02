@@ -42,6 +42,7 @@ data class AppSettings(
     val gpuBenchmarkMs: Float = -1f,
     val gpuMeanAbsDiff: Float = -1f,
     val gpuVerified: Boolean = false,
+    val gpuBenchmarkDetail: String = "",
     val fasterBackend: String = "",
     val backendPreference: BackendPreference = BackendPreference.CPU,
     val saveFormat: SaveFormatPreference = SaveFormatPreference.JPEG,
@@ -65,6 +66,7 @@ class SettingsRepository(private val context: Context) {
         val GPU_BENCHMARK_MS = floatPreferencesKey("gpu_benchmark_ms")
         val GPU_MEAN_DIFF = floatPreferencesKey("gpu_mean_diff")
         val GPU_VERIFIED = booleanPreferencesKey("gpu_verified")
+        val GPU_BENCHMARK_DETAIL = stringPreferencesKey("gpu_benchmark_detail")
         val FASTER_BACKEND = stringPreferencesKey("faster_backend")
         val BACKEND = stringPreferencesKey("backend_pref")
         val SAVE_FORMAT = stringPreferencesKey("save_format")
@@ -93,6 +95,7 @@ class SettingsRepository(private val context: Context) {
             gpuBenchmarkMs = prefs[Keys.GPU_BENCHMARK_MS] ?: -1f,
             gpuMeanAbsDiff = prefs[Keys.GPU_MEAN_DIFF] ?: -1f,
             gpuVerified = prefs[Keys.GPU_VERIFIED] ?: false,
+            gpuBenchmarkDetail = prefs[Keys.GPU_BENCHMARK_DETAIL] ?: "",
             fasterBackend = faster,
             backendPreference = prefs[Keys.BACKEND]?.let { name ->
                 BackendPreference.entries.firstOrNull { it.name == name }
@@ -120,6 +123,7 @@ class SettingsRepository(private val context: Context) {
         gpuMs: Float,
         gpuMeanAbsDiff: Float,
         gpuVerified: Boolean,
+        gpuDetail: String,
         fasterBackend: String,
         selectedBackend: BackendPreference
     ) {
@@ -129,6 +133,7 @@ class SettingsRepository(private val context: Context) {
             it[Keys.GPU_BENCHMARK_MS] = gpuMs
             it[Keys.GPU_MEAN_DIFF] = gpuMeanAbsDiff
             it[Keys.GPU_VERIFIED] = gpuVerified
+            it[Keys.GPU_BENCHMARK_DETAIL] = gpuDetail
             it[Keys.FASTER_BACKEND] = fasterBackend
             it[Keys.BACKEND] = selectedBackend.name
         }

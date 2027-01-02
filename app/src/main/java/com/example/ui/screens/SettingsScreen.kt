@@ -225,6 +225,16 @@ fun SettingsScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        if (state.settings.gpuBenchmarkDetail.isNotBlank()) {
+                            Text(
+                                text = state.settings.gpuBenchmarkDetail,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .padding(horizontal = spacing.xxs)
+                                    .testTag("settings_gpu_benchmark_detail")
+                            )
+                        }
                     }
                 }
                 val batteryStatusLabel = stringResource(

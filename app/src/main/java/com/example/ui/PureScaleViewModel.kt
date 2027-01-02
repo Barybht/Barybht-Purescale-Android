@@ -437,6 +437,7 @@ class PureScaleViewModel(application: Application) : AndroidViewModel(applicatio
                 gpuMs = result.gpuMs,
                 gpuMeanAbsDiff = result.gpuMeanAbsDiff,
                 gpuVerified = result.gpuVerified,
+                gpuDetail = result.gpuDetail,
                 fasterBackend = result.fasterBackend,
                 selectedBackend = selectedBackend
             )

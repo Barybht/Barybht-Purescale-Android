@@ -458,6 +458,16 @@ Java_com_example_dsp_NativeEngine_nativeRunBackendBenchmark(
     return to_jfloat_array(env, out, 6);
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_dsp_NativeEngine_nativeGetLastBenchmarkDetail(JNIEnv* env, jobject) {
+    if (!env || env->ExceptionCheck()) return nullptr;
+    const std::string detail = purescale::get_last_vk_benchmark_detail();
+    if (detail.empty()) return nullptr;
+    jstring out = env->NewStringUTF(detail.c_str());
+    if (!out || env->ExceptionCheck()) return nullptr;
+    return out;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_example_dsp_NativeEngine_nativeProcessBitmap(
     JNIEnv* env,

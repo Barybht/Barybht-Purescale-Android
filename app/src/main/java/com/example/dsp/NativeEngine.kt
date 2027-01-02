@@ -33,6 +33,7 @@ object NativeEngine {
     private external fun nativeToggleToolParams(paramsArray: FloatArray, toolId: Int, enable: Boolean): FloatArray
     private external fun nativeScanInstalledModels(modelsDir: String): Array<String>?
     private external fun nativeRunBackendBenchmark(modelsDir: String, assetManager: AssetManager?): FloatArray?
+    private external fun nativeGetLastBenchmarkDetail(): String?
     private external fun nativeProcessBitmap(
         srcBitmap: Bitmap,
         dstBitmap: Bitmap,
@@ -175,7 +176,8 @@ object NativeEngine {
         val gpuMs: Float,
         val fasterBackend: String,
         val gpuMeanAbsDiff: Float = -1f,
-        val gpuVerified: Boolean = false
+        val gpuVerified: Boolean = false,
+        val gpuDetail: String = ""
     )
 
     fun runBackendBenchmark(modelsDir: String, assetManager: AssetManager?): BackendBenchmarkResult {
@@ -191,12 +193,14 @@ object NativeEngine {
         }
         val gpuDiff = raw.getOrElse(3) { -1f }
         val gpuVerified = raw.getOrElse(4) { 0f } > 0.5f
+        val gpuDetail = nativeGetLastBenchmarkDetail().orEmpty()
         return BackendBenchmarkResult(
             cpuMs = cpuMs,
             gpuMs = gpuMs,
             fasterBackend = faster,
             gpuMeanAbsDiff = gpuDiff,
-            gpuVerified = gpuVerified
+            gpuVerified = gpuVerified,
+            gpuDetail = gpuDetail
         )
     }
 

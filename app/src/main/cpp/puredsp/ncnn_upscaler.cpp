@@ -97,11 +97,39 @@ bool g_learned_avoid_fp16_arith = false;
 bool g_learned_avoid_packing = false;
 std::string g_learned_gpu_name;
 std::unordered_map<std::string, VkProfile> g_verified_vk_profiles;
+bool g_has_verified_default_vk_profile = false;
+VkProfile g_verified_default_vk_profile{};
+std::string g_last_vk_benchmark_detail;
 GpuVendor g_hw_gpu_vendor = GpuVendor::Unknown;
 SocTier g_hw_gpu_tier = SocTier::Mid;
 std::string g_hw_gpu_name;
 int g_applied_powersave = -1;
 bool g_omp_initialized = false;
+
+std::string format_vk_benchmark_detail(
+    const std::string& gpu_name,
+    const char* profile_name,
+    float diff,
+    bool verified
+) {
+    if (gpu_name.empty()) return {};
+    char buf[256];
+    if (verified) {
+        if (diff >= 0.0f) {
+            std::snprintf(buf, sizeof(buf), "%s · %s · diff %.1f",
+                          gpu_name.c_str(), profile_name ? profile_name : "vk", diff);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s · %s",
+                          gpu_name.c_str(), profile_name ? profile_name : "vk");
+        }
+    } else if (diff >= 0.0f) {
+        std::snprintf(buf, sizeof(buf), "%s · failed (%s · diff %.1f)",
+                      gpu_name.c_str(), profile_name ? profile_name : "vk", diff);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s · failed", gpu_name.c_str());
+    }
+    return std::string(buf);
+}
 
 std::vector<VkProfile> build_vk_profile_ladder(bool default_winograd, bool allow_fp16_arith) {
     std::vector<VkProfile> ladder;
@@ -117,7 +145,7 @@ std::vector<VkProfile> build_vk_profile_ladder(bool default_winograd, bool allow
     }
 
     // Prefer direct vec4 conv (wino=false) ahead of Winograd on mobile Vulkan: avoids large scratch
-    // transforms and multi-pass overhead; benchmark still compares wino=true when eligible.
+    // transforms and multi-pass overhead; benchmark also compares wino=true and lmem=false.
     if (g_hw_gpu_prefer_no_lightmode) {
         // Mali-G720: skip lightmode/blob recycling first while keeping FP16 and vec4 packing for speed.
         if (use_fp16_arith && !avoid_pack) {
@@ -144,11 +172,23 @@ std::vector<VkProfile> build_vk_profile_ladder(bool default_winograd, bool allow
         if (default_winograd) {
             ladder.push_back(VkProfile{true, true, true, true, true, allow_lmem, "fp16a_pack_wino_lm"});
         }
+        if (allow_lmem) {
+            ladder.push_back(VkProfile{true, true, false, true, true, false, "fp16a_pack_nolmem"});
+            if (default_winograd) {
+                ladder.push_back(VkProfile{true, true, true, true, true, false, "fp16a_pack_wino_nolmem"});
+            }
+        }
     }
     if (!avoid_fp16 && !avoid_pack) {
         ladder.push_back(VkProfile{true, false, false, true, true, allow_lmem, "fp16_pack_lm"});
         if (default_winograd) {
             ladder.push_back(VkProfile{true, false, true, true, true, allow_lmem, "fp16_pack_wino_lm"});
+        }
+        if (allow_lmem) {
+            ladder.push_back(VkProfile{true, false, false, true, true, false, "fp16_pack_nolmem"});
+            if (default_winograd) {
+                ladder.push_back(VkProfile{true, false, true, true, true, false, "fp16_pack_wino_nolmem"});
+            }
         }
         ladder.push_back(VkProfile{true, false, false, true, false, false, "fp16_pack_nolm"});
     }
@@ -465,9 +505,12 @@ void probe_gpu_devices_locked() {
                     g_learned_avoid_fp16_arith = false;
                     g_learned_avoid_packing = false;
                     g_verified_vk_profiles.clear();
+                    g_has_verified_default_vk_profile = false;
+                    g_verified_default_vk_profile = VkProfile{};
+                    g_last_vk_benchmark_detail.clear();
                 }
 
-                PS_LOGI("Vulkan GPU selected: name=%s vendor=%d tier=%d prefer_nolm=%d safe=%d avoid_fp16=%d fp16=%d/%d/%d/%d bug=%d/%d/%d/%d no_lmem=%d shmem=%u",
+                PS_LOGI("Vulkan GPU selected: name=%s vendor=%d tier=%d prefer_nolm=%d safe=%d avoid_fp16=%d fp16=%d/%d/%d/%d bug=%d/%d/%d/%d no_lmem=%d shmem=%u sg=0x%x",
                         g_hw_gpu_name.c_str(),
                         static_cast<int>(g_hw_gpu_vendor),
                         static_cast<int>(g_hw_gpu_tier),
@@ -483,7 +526,8 @@ void probe_gpu_devices_locked() {
                         info.bug_implicit_fp16_arithmetic() ? 1 : 0,
                         info.bug_buffer_image_load_zero() ? 1 : 0,
                         g_hw_gpu_disable_local_memory ? 1 : 0,
-                        info.max_shared_memory_size());
+                        info.max_shared_memory_size(),
+                        info.support_subgroup_ops());
             }
             ++hw_count;
         }
@@ -1531,6 +1575,15 @@ int get_ncnn_gpu_count_if_initialized() {
 #endif
 }
 
+std::string get_last_vk_benchmark_detail() {
+#ifdef PURESCALE_ENABLE_NCNN
+    std::lock_guard<std::mutex> lock(g_net_mutex);
+    return g_last_vk_benchmark_detail;
+#else
+    return {};
+#endif
+}
+
 void clear_ncnn_cache() {
 #ifdef PURESCALE_ENABLE_NCNN
     std::lock_guard<std::mutex> lock(g_net_mutex);
@@ -1663,6 +1716,7 @@ NcnnBenchmarkResult run_ncnn_benchmark(
     ensure_gpu_initialized_locked();
     const bool has_hw_gpu = (g_gpu_count > 0 && g_hw_gpu_index >= 0);
     if (has_hw_gpu) {
+        g_last_vk_benchmark_detail.clear();
         res.gpu_device_name = g_hw_gpu_name;
         auto try_gpu_benchmark = [&](const VkProfile& prof, bool& out_accuracy_fail, float& out_min, float& out_med, float& out_max, float& out_diff) -> bool {
             out_accuracy_fail = false;
@@ -1755,6 +1809,8 @@ NcnnBenchmarkResult run_ncnn_benchmark(
         bool gpu_ok = false;
         VkProfile best_prof{};
         bool has_best = false;
+        const char* last_failed_name = nullptr;
+        float last_failed_diff = -1.0f;
         int fp16a_rungs_in_ladder = 0;
         int fp16_rungs_in_ladder = 0;
         int fp32_pack_rungs_in_ladder = 0;
@@ -1769,18 +1825,43 @@ NcnnBenchmarkResult run_ncnn_benchmark(
         bool fp16a_passed = false;
         bool fp16_passed = false;
         bool pack_passed = false;
+        bool tested_fp16_noarith_probe = false;
+        bool tested_fp16_nolm_probe = false;
 
         for (size_t i = 0; i < ladder.size(); ++i) {
             const VkProfile& prof = ladder[i];
-            // Once a verified profile passes, only compare its same-tier Winograd sibling for speed.
             if (has_best) {
-                const bool same_tier_sibling =
+                const bool same_tier_variant =
                     prof.fp16_storage == best_prof.fp16_storage &&
                     prof.fp16_arithmetic == best_prof.fp16_arithmetic &&
                     prof.allow_packing == best_prof.allow_packing &&
                     prof.lightmode == best_prof.lightmode &&
-                    prof.allow_winograd != best_prof.allow_winograd;
-                if (!same_tier_sibling) break;
+                    (prof.allow_winograd != best_prof.allow_winograd ||
+                     prof.allow_local_memory != best_prof.allow_local_memory);
+                const bool gpu_already_fast = res.gpu_median_ms < res.cpu_median_ms * 0.90f;
+                if (gpu_already_fast) {
+                    // Already beating CPU: finish comparing Winograd/local-memory siblings in this tier only.
+                    if (!same_tier_variant) break;
+                } else {
+                    // GPU is unexpectedly trailing CPU: probe one FP16 (no fp16a) and one no-lightmode
+                    // rung to catch Qualcomm/Mali shader compiler stalls without testing every duplicate.
+                    const bool fp16_noarith_probe =
+                        !tested_fp16_noarith_probe &&
+                        best_prof.fp16_arithmetic &&
+                        prof.fp16_storage && !prof.fp16_arithmetic &&
+                        prof.allow_packing && prof.lightmode && !prof.allow_winograd;
+                    const bool fp16_nolm_probe =
+                        !tested_fp16_nolm_probe &&
+                        best_prof.fp16_storage && best_prof.lightmode &&
+                        prof.fp16_storage && !prof.fp16_arithmetic &&
+                        prof.allow_packing && !prof.lightmode;
+                    if (!same_tier_variant && !fp16_noarith_probe && !fp16_nolm_probe) {
+                        if (!prof.fp16_storage || !prof.allow_packing) break;
+                        continue;
+                    }
+                    if (fp16_noarith_probe) tested_fp16_noarith_probe = true;
+                    if (fp16_nolm_probe) tested_fp16_nolm_probe = true;
+                }
             }
             bool acc_fail = false;
             float p_min = -1.0f, p_med = -1.0f, p_max = -1.0f, p_diff = -1.0f;
@@ -1794,12 +1875,16 @@ NcnnBenchmarkResult run_ncnn_benchmark(
                 if (prof.fp16_arithmetic) fp16a_passed = true;
                 else if (prof.fp16_storage) fp16_passed = true;
                 if (prof.allow_packing) pack_passed = true;
-                PS_LOGI("Benchmark verified GPU profile model=%s profile=%s dim=%d median=%.1fms diff=%.2f",
-                        model_id.c_str(), prof.name, kDim, p_med, p_diff);
+                PS_LOGI("Benchmark verified GPU profile model=%s profile=%s dim=%d wino=%d lmem=%d fp16a=%d lm=%d median=%.1fms diff=%.2f",
+                        model_id.c_str(), prof.name, kDim,
+                        prof.allow_winograd ? 1 : 0, prof.allow_local_memory ? 1 : 0,
+                        prof.fp16_arithmetic ? 1 : 0, prof.lightmode ? 1 : 0,
+                        p_med, p_diff);
                 if (!has_best || p_med < res.gpu_median_ms) {
                     has_best = true;
                     best_prof = prof;
                     res.gpu_verified = true;
+                    res.gpu_profile_name = prof.name;
                     res.gpu_min_ms = p_min;
                     res.gpu_median_ms = p_med;
                     res.gpu_max_ms = p_max;
@@ -1807,6 +1892,10 @@ NcnnBenchmarkResult run_ncnn_benchmark(
                 }
                 gpu_ok = true;
                 continue;
+            }
+            last_failed_name = prof.name;
+            if (p_diff >= 0.0f) {
+                last_failed_diff = p_diff;
             }
             if (!has_best && p_diff >= 0.0f) {
                 res.gpu_mean_abs_diff = p_diff;
@@ -1821,8 +1910,15 @@ NcnnBenchmarkResult run_ncnn_benchmark(
         }
         if (has_best) {
             g_verified_vk_profiles[model_id] = best_prof;
+            g_has_verified_default_vk_profile = true;
+            g_verified_default_vk_profile = best_prof;
+            g_last_vk_benchmark_detail = format_vk_benchmark_detail(
+                res.gpu_device_name, best_prof.name, res.gpu_mean_abs_diff, true);
             PS_LOGI("Benchmark selected GPU profile model=%s profile=%s median=%.1fms diff=%.2f",
                     model_id.c_str(), best_prof.name, res.gpu_median_ms, res.gpu_mean_abs_diff);
+        } else {
+            g_last_vk_benchmark_detail = format_vk_benchmark_detail(
+                res.gpu_device_name, last_failed_name, last_failed_diff, false);
         }
         // Only disable a tier globally when every rung in that tier genuinely failed accuracy checks.
         if (gpu_ok && !fp16a_passed && fp16a_rungs_in_ladder > 0 && fp16a_acc_fails == fp16a_rungs_in_ladder) {
@@ -1841,6 +1937,8 @@ NcnnBenchmarkResult run_ncnn_benchmark(
                     g_hw_gpu_name.c_str());
         }
         (void)gpu_ok;
+    } else {
+        g_last_vk_benchmark_detail.clear();
     }
 
     if (res.gpu_verified && res.gpu_median_ms > 0.0f) {
@@ -1851,8 +1949,8 @@ NcnnBenchmarkResult run_ncnn_benchmark(
     } else {
         res.faster_code = 0;
     }
-    PS_LOGI("Benchmark result model=%s gpu=%s dim=%d cpu=%.1fms gpu=%.1fms diff=%.2f verified=%d faster=%d",
-            model_id.c_str(), res.gpu_device_name.c_str(), kDim,
+    PS_LOGI("Benchmark result model=%s gpu=%s profile=%s dim=%d cpu=%.1fms gpu=%.1fms diff=%.2f verified=%d faster=%d",
+            model_id.c_str(), res.gpu_device_name.c_str(), res.gpu_profile_name.c_str(), kDim,
             res.cpu_median_ms, res.gpu_median_ms, res.gpu_mean_abs_diff,
             res.gpu_verified ? 1 : 0, res.faster_code);
     return res;
@@ -2168,7 +2266,8 @@ NcnnUpscaleResult run_ncnn_upscale(
         std::vector<VkProfile> ladder = build_vk_profile_ladder(!skip_vk_winograd, allow_fp16_arith);
         bool has_cached = false;
         VkProfile cached_pref{};
-        // Move the previously verified profile for this model to the front so fast clean paths run immediately.
+        // Move the previously verified profile for this model (or the benchmark-winning default
+        // tuning for this GPU) to the front so fast clean paths run immediately.
         const auto cached_it = g_verified_vk_profiles.find(cfg.model_id);
         if (cached_it != g_verified_vk_profiles.end()) {
             has_cached = true;
@@ -2176,6 +2275,25 @@ NcnnUpscaleResult run_ncnn_upscale(
             const auto found = std::find_if(ladder.begin(), ladder.end(), [&](const VkProfile& p) {
                 return same_vk_profile(p, cached_pref);
             });
+            if (found != ladder.end() && found != ladder.begin()) {
+                VkProfile chosen = *found;
+                ladder.erase(found);
+                ladder.insert(ladder.begin(), chosen);
+            }
+        } else if (g_has_verified_default_vk_profile) {
+            const VkProfile& def = g_verified_default_vk_profile;
+            auto found = std::find_if(ladder.begin(), ladder.end(), [&](const VkProfile& p) {
+                return same_vk_profile(p, def);
+            });
+            if (found == ladder.end()) {
+                // For heavy RRDB / non-Winograd graphs, inherit lightmode and local-memory tuning.
+                found = std::find_if(ladder.begin(), ladder.end(), [&](const VkProfile& p) {
+                    return p.fp16_storage == def.fp16_storage &&
+                           p.allow_packing == def.allow_packing &&
+                           p.lightmode == def.lightmode &&
+                           p.allow_local_memory == def.allow_local_memory;
+                });
+            }
             if (found != ladder.end() && found != ladder.begin()) {
                 VkProfile chosen = *found;
                 ladder.erase(found);

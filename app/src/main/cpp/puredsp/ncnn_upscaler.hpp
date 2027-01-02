@@ -45,6 +45,7 @@ struct NcnnBenchmarkResult {
     // 0 = CPU only (no GPU), 1 = CPU faster, 2 = GPU faster, 3 = GPU detected but test failed
     int faster_code = 0;
     std::string gpu_device_name;
+    std::string gpu_profile_name;
 };
 
 void init_ncnn_runtime();
@@ -53,6 +54,9 @@ int get_ncnn_gpu_count();
 
 // Returns -1 if Vulkan has not been probed yet, otherwise the usable hardware GPU count.
 int get_ncnn_gpu_count_if_initialized();
+
+// Returns a short summary of the latest GPU benchmark (device, winning profile, mean abs diff).
+std::string get_last_vk_benchmark_detail();
 
 void clear_ncnn_cache();
 
