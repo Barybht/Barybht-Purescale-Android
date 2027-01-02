@@ -183,7 +183,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish Latest Unzipped APK to GitHub Release
+      - name: Publish Tagged APK to GitHub Release
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,11 +193,19 @@ jobs:
           if [ -f "app/build/outputs/apk/release/app-release-signed.apk" ]; then
             APK_SRC="app/build/outputs/apk/release/app-release-signed.apk"
           fi
-          APK_OUT="$RUNNER_TEMP/PureScale-latest.apk"
+
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          VERSION_NAME="${VERSION_NAME:-1.0.0}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="v${VERSION_NAME}-ci.${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ]; then
+            TAG="${TAG}.r${GITHUB_RUN_ATTEMPT}"
+          fi
+
+          APK_OUT="$RUNNER_TEMP/PureScale-${TAG}.apk"
           cp "$APK_SRC" "$APK_OUT"
 
-          gh release delete latest --yes --cleanup-tag >/dev/null 2>&1 || true
-          gh release create latest "$APK_OUT" \
-            --target "${{ github.sha }}" \
-            --title "PureScale Latest" \
-            --notes "Latest release APK from commit ${{ github.sha }}"
+          gh release create "$TAG" "$APK_OUT" \
+            --target "$GITHUB_SHA" \
+            --title "PureScale ${TAG}" \
+            --notes "CI release APK from commit ${GITHUB_SHA} (run #${GITHUB_RUN_NUMBER}, attempt ${GITHUB_RUN_ATTEMPT:-1})."
