@@ -110,14 +110,21 @@ std::string format_vk_benchmark_detail(
     const std::string& gpu_name,
     const char* profile_name,
     float diff,
-    bool verified
+    bool verified,
+    const std::string& note = {}
 ) {
     if (gpu_name.empty()) return {};
-    char buf[256];
+    char buf[320];
     if (verified) {
-        if (diff >= 0.0f) {
+        if (diff >= 0.0f && !note.empty()) {
+            std::snprintf(buf, sizeof(buf), "%s · %s · diff %.1f (%s)",
+                          gpu_name.c_str(), profile_name ? profile_name : "vk", diff, note.c_str());
+        } else if (diff >= 0.0f) {
             std::snprintf(buf, sizeof(buf), "%s · %s · diff %.1f",
                           gpu_name.c_str(), profile_name ? profile_name : "vk", diff);
+        } else if (!note.empty()) {
+            std::snprintf(buf, sizeof(buf), "%s · %s (%s)",
+                          gpu_name.c_str(), profile_name ? profile_name : "vk", note.c_str());
         } else {
             std::snprintf(buf, sizeof(buf), "%s · %s",
                           gpu_name.c_str(), profile_name ? profile_name : "vk");
@@ -488,13 +495,14 @@ void probe_gpu_devices_locked() {
                 const bool is_mali_g720 = (g_hw_gpu_vendor == GpuVendor::Mali) &&
                     (gpu_name_lower.find("g720") != std::string::npos);
                 // PowerVR (0x1010) triggers lightmode blob-recycling corruption upstream in ncnn (#6935).
+                // Do not force safe_fp32_unpacked on bug_storage_buffer_no_l1(), bug_implicit_fp16_arithmetic(),
+                // or bug_buffer_image_load_zero(): ncnn handles those internally (and Adreno 7xx reports
+                // storage/FP16 quirk flags while still passing verified FP16 packed Vulkan compute).
                 const bool is_powervr = (g_hw_gpu_vendor == GpuVendor::PowerVr);
                 g_hw_gpu_prefer_no_lightmode = is_mali_g720;
-                g_hw_gpu_force_safe_vulkan = is_powervr || info.bug_storage_buffer_no_l1();
+                g_hw_gpu_force_safe_vulkan = is_powervr;
                 g_hw_gpu_avoid_fp16 = !fp16_packed_ok ||
                     !fp16_storage_ok ||
-                    info.bug_implicit_fp16_arithmetic() ||
-                    info.bug_buffer_image_load_zero() ||
                     g_hw_gpu_force_safe_vulkan;
                 if (g_hw_gpu_avoid_fp16) {
                     g_hw_gpu_support_fp16_arithmetic = false;
@@ -1811,6 +1819,7 @@ NcnnBenchmarkResult run_ncnn_benchmark(
         bool has_best = false;
         const char* last_failed_name = nullptr;
         float last_failed_diff = -1.0f;
+        bool last_failed_was_acc = false;
         int fp16a_rungs_in_ladder = 0;
         int fp16_rungs_in_ladder = 0;
         int fp32_pack_rungs_in_ladder = 0;
@@ -1894,6 +1903,7 @@ NcnnBenchmarkResult run_ncnn_benchmark(
                 continue;
             }
             last_failed_name = prof.name;
+            last_failed_was_acc = acc_fail;
             if (p_diff >= 0.0f) {
                 last_failed_diff = p_diff;
             }
@@ -1912,10 +1922,27 @@ NcnnBenchmarkResult run_ncnn_benchmark(
             g_verified_vk_profiles[model_id] = best_prof;
             g_has_verified_default_vk_profile = true;
             g_verified_default_vk_profile = best_prof;
+            std::string fallback_note;
+            if (!best_prof.fp16_storage) {
+                if (g_hw_gpu_force_safe_vulkan) {
+                    fallback_note = "safe_flag";
+                } else if (g_hw_gpu_avoid_fp16) {
+                    fallback_note = "no_fp16";
+                } else if (last_failed_name != nullptr) {
+                    char nbuf[96];
+                    if (last_failed_was_acc && last_failed_diff >= 0.0f) {
+                        std::snprintf(nbuf, sizeof(nbuf), "acc %.1f", last_failed_diff);
+                    } else {
+                        std::snprintf(nbuf, sizeof(nbuf), "err %s", last_failed_name);
+                    }
+                    fallback_note = nbuf;
+                }
+            }
             g_last_vk_benchmark_detail = format_vk_benchmark_detail(
-                res.gpu_device_name, best_prof.name, res.gpu_mean_abs_diff, true);
-            PS_LOGI("Benchmark selected GPU profile model=%s profile=%s median=%.1fms diff=%.2f",
-                    model_id.c_str(), best_prof.name, res.gpu_median_ms, res.gpu_mean_abs_diff);
+                res.gpu_device_name, best_prof.name, res.gpu_mean_abs_diff, true, fallback_note);
+            PS_LOGI("Benchmark selected GPU profile model=%s profile=%s median=%.1fms diff=%.2f note=%s",
+                    model_id.c_str(), best_prof.name, res.gpu_median_ms, res.gpu_mean_abs_diff,
+                    fallback_note.c_str());
         } else {
             g_last_vk_benchmark_detail = format_vk_benchmark_detail(
                 res.gpu_device_name, last_failed_name, last_failed_diff, false);
